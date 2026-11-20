@@ -51,6 +51,23 @@ uint64_t coralnpu_simulator_get_cycle_count(coralnpu_simulator_t* sim) {
   return sim->GetCycleCount();
 }
 
+bool coralnpu_simulator_read_core_state(coralnpu_simulator_t* sim,
+                                        coralnpu_core_state_t* out_state) {
+  if (!sim || !out_state) return false;
+
+  CoralNPUCoreState state{};
+  if (!sim->ReadCoreState(&state)) return false;
+
+  out_state->halted = state.halted;
+  out_state->fault = state.fault;
+  out_state->pc = state.pc;
+  out_state->mepc = state.mepc;
+  out_state->mtval = state.mtval;
+  out_state->mcause = state.mcause;
+  out_state->minstret = state.minstret;
+  return true;
+}
+
 bool coralnpu_simulator_set_trace_callback(
     coralnpu_simulator_t* sim, coralnpu_simulator_trace_fn_t callback,
     void* user_data) {

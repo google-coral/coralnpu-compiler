@@ -17,7 +17,11 @@
 #ifndef TESTS_RUNTIME_TEST_UTILS_H_
 #define TESTS_RUNTIME_TEST_UTILS_H_
 
+// IREE:
+#include "iree/hal/local/executable_library.h"
+
 // Standard library:
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -48,6 +52,25 @@ inline std::vector<uint8_t> ReadFile(const char* path) {
   return buf;
 }
 
+// Returns a 1x1x1 dispatch state with optional bindings.
+inline iree_hal_executable_dispatch_state_v0_t MakeSingleWorkgroupDispatchState(
+    uint8_t binding_count = 0, void* const* binding_ptrs = nullptr,
+    const size_t* binding_lengths = nullptr) {
+  iree_hal_executable_dispatch_state_v0_t state = {};
+  state.workgroup_size_x = 1;
+  state.workgroup_size_y = 1;
+  state.workgroup_size_z = 1;
+  state.workgroup_count_x = 1;
+  state.workgroup_count_y = 1;
+  state.workgroup_count_z = 1;
+  state.max_concurrency = 1;
+  state.binding_count = binding_count;
+  if (binding_count > 0) {
+    state.binding_ptrs = binding_ptrs;
+    state.binding_lengths = binding_lengths;
+  }
+  return state;
+}
 }  // namespace coralnpu::runtime_test
 
 #endif  // TESTS_RUNTIME_TEST_UTILS_H_

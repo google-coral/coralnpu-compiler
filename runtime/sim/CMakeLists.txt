@@ -120,7 +120,8 @@ if(CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
       NAME
         simulator_fpga
       SRCS
-        "fpga/simulator.cpp"
+        "fpga/fpga_simulator.cpp"
+        "fpga/ftdi_simulator.cpp"
         "${CMAKE_SOURCE_DIR}/third_party/coralnpu/sw/utils/nexus_loader/spi_master.cc"
       INCLUDES
         ${FPGA_INCLUDE_DIRS}

@@ -29,6 +29,7 @@ refresh_compile_commands(
     targets = {
         "//compiler/Target:CoralNPUTarget": "--config=dev --features=-parse_headers --host_features=-parse_headers",
         "//runtime/driver/registration": "--config=dev --features=-parse_headers --host_features=-parse_headers",
+        "//runtime/sim/fpga:fpga_simulator": "--config=dev --features=-parse_headers --host_features=-parse_headers",
         "//tools/check_gen": "--config=dev --features=-parse_headers --host_features=-parse_headers",
         "//tools/list-mlir-ops": "--config=dev --features=-parse_headers --host_features=-parse_headers",
         "@iree_core//tools:iree-compile": "--config=dev --features=-parse_headers --host_features=-parse_headers",

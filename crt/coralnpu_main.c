@@ -167,13 +167,19 @@ void main(void) {
   }
 
   const uint64_t instret = coralnpu_read_minstret() - instret_start;
-  const uint64_t cycles = coralnpu_read_mcycle() - cycles_start;
+  const uint64_t cycles_end = coralnpu_read_mcycle();
+  const uint64_t cycles = cycles_end - cycles_start;
   request->kernel_cycles_lo = (uint32_t)cycles;
   request->kernel_cycles_hi = (uint32_t)(cycles >> 32);
   request->kernel_instret_lo = (uint32_t)instret;
   request->kernel_instret_hi = (uint32_t)(instret >> 32);
+  // Reuse the post-loop mcycle sample to avoid a second CSR read (~+48-60 B
+  // ITCM and a retirement-buffer drain) right before mpause.
+  request->total_cycles_lo = (uint32_t)cycles_end;
+  request->total_cycles_hi = (uint32_t)(cycles_end >> 32);
   request->valid_mask = CORALNPU_DISPATCH_VALID_KERNEL_CYCLES |
-                        CORALNPU_DISPATCH_VALID_KERNEL_INSTRET;
+                        CORALNPU_DISPATCH_VALID_KERNEL_INSTRET |
+                        CORALNPU_DISPATCH_VALID_TOTAL_CYCLES;
 
   request->status = CORALNPU_DISPATCH_STATUS_COMPLETE;
   coralnpu_halt();

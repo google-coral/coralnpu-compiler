@@ -53,17 +53,9 @@ iree_status_t IssueDispatch(coralnpu_simulator_t* sim,
   size_t binding_lengths[1] = {3 * sizeof(uint32_t)};
   const bool binding_writeable[1] = {true};
 
-  iree_hal_executable_dispatch_state_v0_t dispatch_state = {};
-  dispatch_state.workgroup_size_x = 1;
-  dispatch_state.workgroup_size_y = 1;
-  dispatch_state.workgroup_size_z = 1;
-  dispatch_state.workgroup_count_x = 1;
-  dispatch_state.workgroup_count_y = 1;
-  dispatch_state.workgroup_count_z = 1;
-  dispatch_state.max_concurrency = 1;
-  dispatch_state.binding_count = 1;
-  dispatch_state.binding_ptrs = binding_ptrs;
-  dispatch_state.binding_lengths = binding_lengths;
+  const iree_hal_executable_dispatch_state_v0_t dispatch_state =
+      coralnpu::runtime_test::MakeSingleWorkgroupDispatchState(
+          /*binding_count=*/1, binding_ptrs, binding_lengths);
 
   return iree_hal_simulator_issue_dispatch_inline(
       sim, iree_make_const_byte_span(image.data(), image.size()),

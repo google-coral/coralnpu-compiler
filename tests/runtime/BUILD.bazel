@@ -25,6 +25,9 @@ cc_library(
     name = "test_utils",
     testonly = True,
     hdrs = ["test_utils.h"],
+    deps = [
+        "@iree_core//runtime/src/iree/hal/local:executable_library",
+    ],
 )
 
 coralnpu_rv32_elf(
@@ -48,6 +51,52 @@ cc_test(
     ],
     deps = [
         ":test_utils",
+        "//runtime/sim:simulation",
+        "//runtime/sim:simulator",
+        "//runtime/sim:simulator_mpact",
+        "@iree_core//runtime/src/iree/base",
+        "@iree_core//runtime/src/iree/hal/local:executable_library",
+    ],
+)
+
+# Checks that simulator_inline annotates abnormal failures with core CSRs.
+cc_test(
+    name = "simulator_inline_test",
+    srcs = ["simulator_inline_test.cc"],
+    args = ["$(rootpath :local_memory_size_firmware.elf)"],
+    data = [":local_memory_size_firmware.elf"],
+    linkstatic = True,
+    tags = ["ci"],
+    deps = [
+        ":test_utils",
+        "//crt:coralnpu_dispatch_hdrs",
+        "//runtime/driver:run_hooks",
+        "//runtime/sim:simulation",
+        "//runtime/sim:simulator",
+        "@coralnpu_hw//hw_sim:coralnpu_simulator_headers",
+        "@iree_core//runtime/src/iree/base",
+        "@iree_core//runtime/src/iree/hal/local:executable_library",
+    ],
+)
+
+# Checks that CRT firmware writes total_cycles on completion and clears
+# valid_mask on coralnpu_dispatch_fail.
+cc_test(
+    name = "dispatch_counters_test",
+    srcs = ["dispatch_counters_test.cc"],
+    args = ["$(rootpath :local_memory_size_firmware.elf)"],
+    data = [":local_memory_size_firmware.elf"],
+    linkstatic = True,
+    tags = [
+        "ci",
+        "driver=coralnpu",
+        "simulator=mpact",
+        "target=coralnpu",
+    ],
+    deps = [
+        ":test_utils",
+        "//crt:coralnpu_dispatch_hdrs",
+        "//runtime/driver:run_hooks",
         "//runtime/sim:simulation",
         "//runtime/sim:simulator",
         "//runtime/sim:simulator_mpact",

@@ -208,6 +208,18 @@ static void iree_hal_coralnpu_stats_collector_read_request(
     stats->valid_fields |=
         IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_INSTRET_KERNEL;
   }
+  // Prefer the host cycle_count delta (set in after_run) so backends that do
+  // not reset mcycle across dispatches (such as MPACT) keep per-dispatch
+  // counts; fall back to firmware total_cycles when the host reports no cycle
+  // delta (FPGA).
+  if (!iree_all_bits_set(stats->valid_fields,
+                         IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_CYCLES_TOTAL) &&
+      iree_all_bits_set(request.valid_mask,
+                        CORALNPU_DISPATCH_VALID_TOTAL_CYCLES)) {
+    stats->cycles_total =
+        ((uint64_t)request.total_cycles_hi << 32) | request.total_cycles_lo;
+    stats->valid_fields |= IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_CYCLES_TOTAL;
+  }
 }
 
 // Records the cycles of the run of |run|, the counters of the firmware and the

@@ -34,7 +34,7 @@ test_suite(
         "//metrics/tests/tools:ci",
         "//tests/dma:ci",
         "//tests/examples:ci",
-        # "//tests/fpga:ci",
+        "//tests/fpga:ci",
         "//tests/models/linalg:ci",
         "//tests/models/stablehlo:ci",
         "//tests/python-bindings:ci",

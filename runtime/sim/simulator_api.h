@@ -43,7 +43,6 @@ void coralnpu_simulator_write_mem(coralnpu_simulator_t *sim, uint32_t addr,
                                   const void *data, size_t size);
 void coralnpu_simulator_read_mem(coralnpu_simulator_t *sim, uint32_t addr,
                                  void *data, size_t size);
-
 // Called before each executed instruction with its program counter and raw
 // encoding (the low 16 bits for compressed instructions).
 typedef void (*coralnpu_simulator_trace_fn_t)(void *user_data, uint32_t pc,
@@ -57,10 +56,30 @@ typedef void (*coralnpu_simulator_mem_access_fn_t)(void *user_data,
                                                    uint32_t size,
                                                    bool is_store);
 
-// Runs the core from |start_pc| until it halts (or hits the step timeout on
-// cycle-stepped RTL backends). Returns false if the core did not halt.
+// Core execution and machine trap CSR state read after a dispatch stops.
+typedef struct coralnpu_core_state_t {
+  // Whether the core halted, and whether it halted on a fault.
+  bool halted;
+  bool fault;
+  // The program counter and machine trap CSRs.
+  uint32_t pc;
+  uint32_t mepc;
+  uint32_t mtval;
+  uint32_t mcause;
+  // Retired instruction count reported by the backend.
+  uint64_t minstret;
+} coralnpu_core_state_t;
+
+// Runs the core from |start_pc| until it stops (or hits the step timeout on
+// cycle-stepped RTL backends). Returns false if the core did not stop (timed
+// out or backend error).
 bool coralnpu_simulator_run(coralnpu_simulator_t *sim, uint32_t start_pc);
 uint64_t coralnpu_simulator_get_cycle_count(coralnpu_simulator_t *sim);
+// Reads core execution and trap CSR state into |out_state|. Returns false if
+// |sim| or |out_state| is NULL, or if the backend cannot read core state
+// (leaving |out_state| unchanged).
+bool coralnpu_simulator_read_core_state(coralnpu_simulator_t *sim,
+                                        coralnpu_core_state_t *out_state);
 
 // Installs |callback| (with disassembly disabled) for instruction tracing on
 // |sim|, or removes any installed callback when |callback| is NULL. Returns

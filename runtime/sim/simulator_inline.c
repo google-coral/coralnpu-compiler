@@ -148,6 +148,27 @@ static uint64_t iree_hal_coralnpu_sample_hash(const uint8_t* bytes,
   return h;
 }
 
+// Annotates |status| with core execution and trap CSRs from |sim| when status
+// annotations are enabled and the backend supports ReadCoreState.
+static iree_status_t iree_hal_coralnpu_annotate_core_state(
+    coralnpu_simulator_t* sim, iree_status_t status) {
+#if (IREE_STATUS_FEATURES & IREE_STATUS_FEATURE_ANNOTATIONS) != 0
+  coralnpu_core_state_t state = {0};
+  if (!coralnpu_simulator_read_core_state(sim, &state)) {
+    return status;
+  }
+  return iree_status_annotate_f(
+      status,
+      "core state: halted=%u fault=%u pc=0x%08" PRIx32 " mepc=0x%08" PRIx32
+      " mcause=0x%08" PRIx32 " mtval=0x%08" PRIx32 " minstret=%" PRIu64,
+      (unsigned)state.halted, (unsigned)state.fault, state.pc, state.mepc,
+      state.mcause, state.mtval, state.minstret);
+#else
+  (void)sim;
+  return status;
+#endif  // IREE_STATUS_FEATURE_ANNOTATIONS
+}
+
 iree_status_t iree_hal_simulator_issue_dispatch_inline(
     coralnpu_simulator_t* sim, iree_const_byte_span_t dispatch_image,
     const iree_hal_executable_dispatch_state_v0_t* dispatch_state,
@@ -354,7 +375,9 @@ iree_status_t iree_hal_simulator_issue_dispatch_inline(
   run.halted = halted;
   if (hooks && hooks->after_run) hooks->after_run(hooks->self, &run);
   if (!halted) {
-    return iree_make_status(IREE_STATUS_INTERNAL, "CoralNPU core did not halt");
+    return iree_hal_coralnpu_annotate_core_state(
+        sim,
+        iree_make_status(IREE_STATUS_INTERNAL, "CoralNPU core did not halt"));
   }
 
   coralnpu_simulator_read_mem(sim, elf_layout.dispatch_request_addr, &request,
@@ -362,15 +385,23 @@ iree_status_t iree_hal_simulator_issue_dispatch_inline(
 
   if (request.magic != CORALNPU_DISPATCH_MAGIC ||
       request.version != CORALNPU_DISPATCH_VERSION) {
-    return iree_make_status(IREE_STATUS_DATA_LOSS,
-                            "firmware corrupted the CoralNPU dispatch request");
+    return iree_hal_coralnpu_annotate_core_state(
+        sim,
+        iree_make_status(IREE_STATUS_DATA_LOSS,
+                         "firmware corrupted the CoralNPU dispatch request"));
   }
 
   if (request.status != CORALNPU_DISPATCH_STATUS_COMPLETE) {
-    return iree_make_status(
+    iree_status_t status = iree_make_status(
         IREE_STATUS_INTERNAL,
         "firmware dispatch did not complete: status=%u return_code=%" PRId32,
         (unsigned)request.status, request.return_code);
+    // Clean software errors via coralnpu_dispatch_fail do not represent core
+    // traps; skip ReadCoreState to avoid cold-path SPI/AXI reads.
+    if (request.status != CORALNPU_DISPATCH_STATUS_ERROR) {
+      status = iree_hal_coralnpu_annotate_core_state(sim, status);
+    }
+    return status;
   }
 
   for (uint32_t i = 0; i < dispatch_state->binding_count; ++i) {

@@ -45,6 +45,7 @@ typedef enum coralnpu_dispatch_status_t {
 typedef enum coralnpu_dispatch_valid_t {
   CORALNPU_DISPATCH_VALID_KERNEL_CYCLES = 1u << 0,   // kernel_cycles_{lo,hi}
   CORALNPU_DISPATCH_VALID_KERNEL_INSTRET = 1u << 1,  // kernel_instret_{lo,hi}
+  CORALNPU_DISPATCH_VALID_TOTAL_CYCLES = 1u << 2,    // total_cycles_{lo,hi}
 } coralnpu_dispatch_valid_t;
 
 typedef struct coralnpu_dispatch_request_t {
@@ -87,13 +88,27 @@ typedef struct coralnpu_dispatch_request_t {
   uint32_t kernel_cycles_hi;
   uint32_t kernel_instret_lo;
   uint32_t kernel_instret_hi;
+
+  // Raw mcycle since the last core reset, sampled by firmware at the end of
+  // the workgroup loop in main() (reusing the kernel_cycles end read; omitted
+  // on coralnpu_dispatch_fail and hardware traps). On backends that reset the
+  // core per dispatch (such as FPGA), this approximates total dispatch cycles;
+  // on reused instances that do not reset mcycle (such as MPACT), it is
+  // cumulative across dispatches, so host cycle_count takes precedence.
+  uint32_t total_cycles_lo;
+  uint32_t total_cycles_hi;
+
+  // Zero-initialized padding rounding the request to 96 bytes (6 x 16-byte
+  // beats), matching the 16-byte .noinit alignment and avoiding a trailing
+  // read-modify-write SPI read in SpiMaster::v2_write_data.
+  uint32_t reserved;
 } coralnpu_dispatch_request_t;
 
 #if defined(__cplusplus)
-static_assert(sizeof(coralnpu_dispatch_request_t) == 84,
+static_assert(sizeof(coralnpu_dispatch_request_t) == 96,
               "unexpected CoralNPU dispatch ABI size");
 #else
-_Static_assert(sizeof(coralnpu_dispatch_request_t) == 84,
+_Static_assert(sizeof(coralnpu_dispatch_request_t) == 96,
                "unexpected CoralNPU dispatch ABI size");
 #endif
 

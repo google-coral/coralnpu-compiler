@@ -47,8 +47,8 @@ and simulator backends (`runtime/sim/`) across two narrow C boundaries:
      (`dispatch_request_addr`), the `.heap` bump-allocator end address
      (`heap_cursor`), the backend HAL-binding DDR window (`ddr_start`,
      `ddr_size`, starting at `IREE_HAL_CORALNPU_DDR_START` above any reserved
-     guest DMA trace region), and whether the core halted at `mpause`
-     (`halted`).
+     guest DMA trace region), and whether the core stopped (`halted`, covering
+     both clean `mpause` and hardware fault halt).
    - `simulator_inline.c` clears both trace and memory-access callbacks right
      after `coralnpu_simulator_run` (before `after_run`), so collector pointers
      never outlive a dispatch on reused simulators. At the start of
@@ -66,6 +66,12 @@ and simulator backends (`runtime/sim/`) across two narrow C boundaries:
      `metrics/runtime/stats_collector.c` reads `cycle_count` last (after any
      stack painting and callback registration), and `after_run` reads
      `cycle_count` first (before reading the mailbox or scanning the stack).
+   - **Abnormal Failure Diagnostics**: On timeout (`!halted`), dispatch request
+     corruption, or unexpected dispatch status (excluding clean software
+     `CORALNPU_DISPATCH_STATUS_ERROR`), `simulator_inline.c` reads core
+     execution and trap CSRs via `coralnpu_simulator_read_core_state`
+     (`runtime/sim/simulator_api.h`) and annotates `iree_status_t` with
+     `iree_status_annotate_f` (§1.6).
 
 ```text
              +----------------------------------------------------+
@@ -96,12 +102,12 @@ and simulator backends (`runtime/sim/`) across two narrow C boundaries:
 +----------------------------------+   :   [B2] coralnpu_run_hooks.h
 | FIRMWARE (crt/)                  |   :
 |  [coralnpu_main.c]               |   :
-|   5. mcycle / minstret around    |   :
-|      workgroup loop -> mailbox   |   :
+|   5. kernel mcycle/minstret +    |   :
+|      total_cycles -> mailbox     |   :
 +----------------------------------+   :
 ```
 
-### 1.2 Firmware-Measured Kernel Counters (`crt/`)
+### 1.2 Firmware-Measured Counters (`crt/`)
 
 - **64-bit RV32 CSR Reads (`crt/coralnpu_main.c`)**:
   `coralnpu_read_mcycle()` and `coralnpu_read_minstret()` use the standard
@@ -111,23 +117,42 @@ and simulator backends (`runtime/sim/`) across two narrow C boundaries:
   after the loop, it samples `minstret` first and `mcycle` second so the
   `minstret` read sequence does not inflate `instret.kernel`.
 - **Mailbox Layout (`crt/coralnpu_dispatch.h`)**:
-  `coralnpu_dispatch_request_t` (84 bytes, enforced by `static_assert` and by a
-  runtime ELF symbol-size check in `simulator_inline.c`) reserves 20 output
-  bytes starting at offset 64 (`valid_mask`, `kernel_cycles_lo`,
-  `kernel_cycles_hi`, `kernel_instret_lo`, `kernel_instret_hi`). The firmware
-  sets `CORALNPU_DISPATCH_VALID_KERNEL_CYCLES` (`1u << 0`) and
-  `CORALNPU_DISPATCH_VALID_KERNEL_INSTRET` (`1u << 1`) only after the 3D
-  workgroup loop completes; early validation or workgroup execution failures
-  call `coralnpu_dispatch_fail`, leaving `valid_mask = 0`.
+  `coralnpu_dispatch_request_t` is 96 bytes (enforced by `static_assert` and an
+  ELF symbol-size check in `simulator_inline.c`). It reserves 32 output bytes
+  starting at offset 64: `valid_mask`, `kernel_cycles_{lo,hi}`,
+  `kernel_instret_{lo,hi}`, `total_cycles_{lo,hi}`, and 4 bytes of
+  zero-initialized `reserved` padding. Rounding the struct to 96 bytes (6 x
+  16-byte FPGA SPI beats) consumes existing `.noinit` 16-byte alignment padding
+  at zero extra DTCM cost and removes `SpiMaster::v2_write_data`'s trailing
+  read-modify-write SPI read on every host dispatch write. After the 3D
+  workgroup loop completes, `main()` reuses its post-loop `cycles_end` `mcycle`
+  read for `total_cycles_{lo,hi}` and sets
+  `CORALNPU_DISPATCH_VALID_KERNEL_CYCLES` (`1u << 0`),
+  `CORALNPU_DISPATCH_VALID_KERNEL_INSTRET` (`1u << 1`), and
+  `CORALNPU_DISPATCH_VALID_TOTAL_CYCLES` (`1u << 2`). It then writes
+  `CORALNPU_DISPATCH_STATUS_COMPLETE` and halts via 1-instruction `mpause`.
+  Early validation or workgroup failures call `coralnpu_dispatch_fail`, leaving
+  `valid_mask = 0`; hardware exceptions likewise leave `valid_mask = 0`.
+- **Host-Precedence Fallback for `cycles.total` (`stats_collector.c`)**:
+  `stats_collector.c` prefers the host simulator's `core.cycle_count()` delta
+  whenever `cycle_end > cycle_start` (Verilator, MPACT, and Spike). Keeping
+  host precedence protects MPACT, where a reused simulator instance does not
+  reset `mcycle` between dispatches. On FPGA, `CoreAxi` does not clock-gate on
+  `halted` and `mcycle` keeps incrementing during USB-SPI polling after
+  `mpause`, so `core.cycle_count()` returns `0`. Whenever the host yields no
+  cycle delta and `CORALNPU_DISPATCH_VALID_TOTAL_CYCLES` is set,
+  `stats_collector.c` falls back to firmware `total_cycles_{lo,hi}`.
 - **ITCM Footprint Guardrails in `crt/coralnpu_main.c`**:
-  `crt/coralnpu_main.o` is linked into every dispatch ELF against an 8 KiB ITCM
-  budget. To stay within that budget, `coralnpu_dispatch_fail` is marked
-  `__attribute__((noinline))` and writes directly to
-  `coralnpu_dispatch_request`. In addition, `coralnpu_read_{mcycle,minstret}`
-  are marked `__attribute__((always_inline))` with a `"memory"` clobber to
-  prevent out-of-line emission under `-Os` and memory reordering across CSR
-  reads, and the zero-initialized 80-byte `environment` struct is placed in
-  `.bss` (`DTCM`) rather than `.rodata` (`ITCM`).
+  `crt/coralnpu_main.o` is linked into every dispatch ELF against an 8 KiB
+  default ITCM budget. To stay within that budget, `coralnpu_dispatch_fail` is
+  marked `__attribute__((noinline))` and writes directly to
+  `coralnpu_dispatch_request`, and `total_cycles_{lo,hi}` reuses the post-loop
+  `cycles_end` read without adding extra CSR reads or retirement-buffer stalls.
+  In addition, `coralnpu_read_{mcycle,minstret}` are marked
+  `__attribute__((always_inline))` with a `"memory"` clobber to prevent
+  out-of-line emission under `-Os` and memory reordering across CSR reads, and
+  the zero-initialized 80-byte `environment` struct is placed in `.bss`
+  (`DTCM`) rather than `.rodata` (`ITCM`).
 
 ### 1.3 ELF Memory Footprint & Stack High-Water Mark (`metrics/runtime/`)
 
@@ -294,6 +319,82 @@ two single-threaded, `<stdio.h>`-free formatting modules:
   Python MPACT integration tests (`stats_test`, `memory_test`) and the
   single-process MPACT trace-reuse C++ test
   (`tests/runtime/simulator_trace_reuse_test.cc`) remain Bazel-only.
+
+### 1.6 FPGA Hardware Backend, Fault CSR Diagnostics & Host Tests
+
+- **High-Memory CSR Map & Library Split (`runtime/sim/fpga/`)**:
+  Nexus FPGA bitstreams use the 1024 KiB ITCM / 1024 KiB DTCM high-memory map
+  with core CSRs at `kCsrBase = 0x200000`. `CoreTlulCSR` sits on its own
+  `readRouter` port on the ungated fabric clock, independent of `BankedDtcm`
+  and `lsuBridge`. Offsets `0x010..0x0f0` are unmapped and return TL-UL
+  `SLVERR`, so host CSR reads skip that gap:
+
+  | Beat Offset | 32-Bit Word Lanes (`[0, 1, 2, 3]`)                 | Notes                                                                |
+  | :---------- | :------------------------------------------------- | :------------------------------------------------------------------- |
+  | `+0x000`    | `[resetReg, pcStartReg, statusReg, 0]`             | `resetReg(0)=reset`, `resetReg(1)=cg`; `statusReg=Cat(fault,halted)` |
+  | `+0x100`    | `[pc, mepc, mtval, mcause]`                        | Program counter and machine trap CSRs.                               |
+  | `+0x110`    | `[mcycle_lo, mcycle_hi, minstret_lo, minstret_hi]` | Hardware latches all four words atomically in one cycle.             |
+
+  To keep LGPL-2.1 `@libftdi1`/`@libusb` out of `//tests:ci` and
+  `refresh_compile_commands`, `runtime/sim/fpga/` splits into two Bazel targets.
+  `:fpga_simulator` (`simulator.h`, `fpga_simulator.cpp`, Apache-2.0 only,
+  `linkstatic = True`) exposes `coralnpu::CreateFpgaSimulator`, which takes an
+  already-connected `std::unique_ptr<FtdiInterface>` so every `FpgaSimulator`
+  owns a live transport for its lifetime. `:simulator` (`ftdi_simulator.cpp`,
+  `linkstatic = True`, `alwayslink = True`) owns `FtdiImpl` and
+  `coralnpu_simulator_fpga_create`.
+- **Fault Termination & Stateless Coalesced `ReadCoreState`**:
+  `FpgaSimulator`'s constructor writes `resetReg = 3` (`cg=1, reset=1`) once
+  per instance to quiesce any prior runaway core before staging memory. Reused
+  passing dispatches rely on `halted == 1` from the prior `mpause`, while
+  `Run()` pulses reset before launching. On any failed or timed-out dispatch,
+  `simulator_backend.c` destroys the instance so the next dispatch constructs a
+  fresh instance and asserts `resetReg = 3` before writing memory.
+  `WaitForTermination` polls beat `+0x000` via `v2_read_lines` into a 16-byte
+  stack buffer (skipping `v2_read_data`'s wrapper buffer), always polling once
+  before checking `poll_timeout`. Polling stops immediately and returns `true`
+  when `statusReg` sets either `halted` (`0x1`) or `fault` (`0x2`). On
+  transient SPI read errors below the retry limit (10 retries), the loop skips
+  the status check but still enforces `poll_timeout` before sleeping
+  `retry_delay` (clamped to the remaining deadline). Normal post-spin polling
+  sleeps 10 ms (likewise clamped) after 100 ms of busy-polling.
+
+  `FpgaSimulator::ReadCoreState` is completely stateless (matching Verilator
+  and MPACT). It returns `false` if `state` is null, reads beat `+0x000` (1
+  beat) and `+0x100` (2 contiguous beats, 32 bytes) into a local
+  `CoralNPUCoreState`, and writes `*state` only on full success.
+- **Uniform Failure Diagnostics & RTL `ebreak` Behavior**:
+  After `hooks->after_run` (preserving §1.1's RTL cycle-counter invariant
+  unconditionally), `runtime/sim/simulator_inline.c` checks for timeout
+  (`!halted`), dispatch request corruption, or unexpected dispatch status. Clean
+  software `CORALNPU_DISPATCH_STATUS_ERROR` skips `ReadCoreState` to avoid
+  cold-path SPI or AXI reads. Under
+  `#if (IREE_STATUS_FEATURES & IREE_STATUS_FEATURE_ANNOTATIONS) != 0`, other
+  failures call `coralnpu_simulator_read_core_state`
+  (`runtime/sim/simulator_api.h`) and annotate `iree_status_t` via
+  `iree_status_annotate_f` with `halted`, `fault`, `pc`, `mepc`, `mcause`,
+  `mtval`, and `minstret`. Backends without `ReadCoreState` (such as Spike)
+  return `false` and keep the base error message; passing dispatches never call
+  `ReadCoreState`. Upstream
+  `third_party/coralnpu/toolchain/crt/coralnpu_exceptions.cc` executes `ebreak`
+  on trapped exceptions. That preserves the faulting `mepc` and sets
+  `statusReg = 0x3` (`fault=1, halted=1`), while overwriting `mcause` to `0x19`
+  (`usageFault`). RTL (`Bru.scala`/`Csr.scala`) sets `mtval` to `0`, whereas
+  MPACT sets `mtval` to the `ebreak` instruction PC (`inst->address()`).
+- **Host Unit Tests & Bazel FPGA Targets (`runtime/sim/fpga/simulator.h`,
+  `tests/fpga/BUILD.bazel`, `tests/runtime/BUILD.bazel`)**:
+  `coralnpu::CreateFpgaSimulator` takes an injected `FtdiInterface` and
+  `FpgaSimulatorOptions` (`poll_timeout`, `retry_delay`, `reset_pulse`).
+  `//tests/fpga:fpga_simulator_test` (plain `main()`, `linkstatic = True`,
+  `tags = ["ci"]`, linking only `:fpga_simulator`) verifies constructor
+  quiescing, halt, fault, coalesced CSR reads, timeout, and retry exhaustion
+  without hardware or `@libftdi1`. Cross-backend failure CSR annotation and
+  real-firmware `total_cycles` writes are verified by
+  `//tests/runtime:simulator_inline_test` and
+  `//tests/runtime:dispatch_counters_test`. `tests/fpga/BUILD.bazel` builds
+  high-memory check modules in `//tests/fpga:ci` (`npu_compile_tests`) and tags
+  hardware targets with `driver=coralnpu`, `simulator=fpga`, and
+  `target=coralnpu`.
 
 ---
 
@@ -581,8 +682,10 @@ flowchart LR
     compute integer means over successful runs only when every successful run
     reported that leaf. Likewise, each `cycles` or `instret` sum (per-dispatch
     or in `summary.simulators.<sim>`) is emitted only when every constituent run
-    reported that leaf. `inst_mix` (all 11 buckets) and `mem_traffic` (all 8
-    region byte leaves) use atomic whole-object completeness across runs and
+    reported that leaf (for example, a failed run omits `cycles.kernel`, and on
+    backends without a host cycle counter such as FPGA also omits
+    `cycles.total`). `inst_mix` (all 11 buckets) and `mem_traffic` (all 8 region
+    byte leaves) use atomic whole-object completeness across runs and
     dispatches, keeping derived `total` sums exact and matching
     `stats_pretty.c`. Backends without tracing omit both objects, and neither
     emits `*_per_run` averages.
@@ -703,23 +806,24 @@ absent/zero, avoiding `cycles_per_run` truncation).
   and per-simulator totals. When `failures == 0` and both `cycles.total` and
   `cycles.kernel` are present (`cycles.total > 0`), the simulator bullet shows
   `<total> cycles (<kernel> kernel, <launch>% launch)`. Otherwise it falls back
-  to `<total> cycles, <kernel> in the kernels` (`n/a` on FPGA or failed runs).
-  Available `CPI`, `MAC/cyc`, run-weighted Zvt MAC rate, Zvt kernel cycle share,
-  and `comp` / `comp+mem` slowdown follow on the same line.
+  to `<total> cycles, <kernel> in the kernels` (`n/a` on failed runs or when
+  `cycles.total` is absent). Available `CPI`, `MAC/cyc`, run-weighted Zvt MAC
+  rate, Zvt kernel cycle share, and `comp` / `comp+mem` slowdown follow on the
+  same line.
 - **Tables & Row Filtering**: `format_table` expands child column widths when a
   grouped header is narrower than `len(label) + 4` across `"  "` gaps so banners
   never overhang. Dispatch names qualify as `<executable>::<name>` when
   non-unique across executables; lists render as `MxNxK` and stack overflows as
   `<peak>!`.
 
-| Section                        | Columns                                                                                                                                                       | Omission & Row Filtering                                                                                                                                                     |
-| :----------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------ | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `## Dispatches`                | `dispatch`, `simulator`, `runs`, `failed`, `cycles`, `kernel`, `launch` (`%`), `kinstret`, `itcm`, `data`, `heap`, `stack`, `zvt` (`yes`/`no`/`<cand>/<low>`) | Always rendered; unrun bundled dispatches emit one row with `n/a` runtime columns (`launch` is `n/a` on unrun, failed, or missing-`cycles.total` FPGA runs).                 |
-| `## Tile grid`                 | `dispatch`, `op`, `loops`, `workgroup`, `dtcm`, `vector`, `zvt` (blank if absent)                                                                             | Omitted if no dispatch has `tile_grid`; skips dispatches without `tile_grid`.                                                                                                |
-| `## Static work`               | `dispatch`, grouped `ops` (`macs`, `other`), `io_B`, `ops/B`, grouped `lower bound` (`comp`, `mem`)                                                           | Omitted if no dispatch has `work`; skips dispatches without `work`; `n/a` for missing `ops/B` (`io_B == 0`) or `lower_bound`; caption derives tiles and DBus from `target`.  |
-| `## Throughput & lower bounds` | `dispatch`, `simulator`, `mac/cyc`, `cpi`, grouped `slowdown` (`comp`, `comp+mem`)                                                                            | Omitted if no run has any metric; filters to active simulators and skips unrun dispatches; `n/a` on incomplete/failed rows.                                                  |
-| `## Instruction mix`           | `dispatch`, `simulator`, `total`, grouped `zvt` / `rvv` / `scalar` (11 buckets)                                                                               | Omitted if no simulator traced it; filters to tracing simulators, skips unrun dispatches, `n/a` on missing rows.                                                             |
-| `## Memory traffic`            | `dispatch`, `simulator`, grouped `itcm` / `dtcm` / `ddr` / `other` (`rd`, `wr`)                                                                               | Same filtering as `## Instruction mix`; each telemetry table includes a 1-sentence caveat.                                                                                   |
+| Section                        | Columns                                                                                                                                                       | Omission & Row Filtering                                                                                                                                                    |
+| :----------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------ | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `## Dispatches`                | `dispatch`, `simulator`, `runs`, `failed`, `cycles`, `kernel`, `launch` (`%`), `kinstret`, `itcm`, `data`, `heap`, `stack`, `zvt` (`yes`/`no`/`<cand>/<low>`) | Always rendered; unrun bundled dispatches emit one row with `n/a` runtime columns (`launch` is `n/a` on unrun, failed, or missing-`cycles.total` runs).                     |
+| `## Tile grid`                 | `dispatch`, `op`, `loops`, `workgroup`, `dtcm`, `vector`, `zvt` (blank if absent)                                                                             | Omitted if no dispatch has `tile_grid`; skips dispatches without `tile_grid`.                                                                                               |
+| `## Static work`               | `dispatch`, grouped `ops` (`macs`, `other`), `io_B`, `ops/B`, grouped `lower bound` (`comp`, `mem`)                                                           | Omitted if no dispatch has `work`; skips dispatches without `work`; `n/a` for missing `ops/B` (`io_B == 0`) or `lower_bound`; caption derives tiles and DBus from `target`. |
+| `## Throughput & lower bounds` | `dispatch`, `simulator`, `mac/cyc`, `cpi`, grouped `slowdown` (`comp`, `comp+mem`)                                                                            | Omitted if no run has any metric; filters to active simulators and skips unrun dispatches; `n/a` on incomplete/failed rows.                                                 |
+| `## Instruction mix`           | `dispatch`, `simulator`, `total`, grouped `zvt` / `rvv` / `scalar` (11 buckets)                                                                               | Omitted if no simulator traced it; filters to tracing simulators, skips unrun dispatches, `n/a` on missing rows.                                                            |
+| `## Memory traffic`            | `dispatch`, `simulator`, grouped `itcm` / `dtcm` / `ddr` / `other` (`rd`, `wr`)                                                                               | Same filtering as `## Instruction mix`; each telemetry table includes a 1-sentence caveat.                                                                                  |
 
 ~~~markdown
 # CoralNPU workload report
@@ -951,7 +1055,7 @@ symmetrically into a single `runs: 0 -> N` or `runs: N -> 0` structural diff:
 | `dispatches[].zvt.lowered`                                                                                                                                                                    | `>=` (higher) | Fails on dropped Zvt lowering (`true -> false`); treats `false -> true` as an improvement.                                                                                                                      |
 | `dispatches[].{itcm_used,data_used}`                                                                                                                                                          | `<=` (lower)  | Zero-tolerance ratchet on static ELF ITCM and DTCM bytes.                                                                                                                                                       |
 | `dispatches[].runs.<sim>.runs`                                                                                                                                                                | `==` (exact)  | Catches skipped or extra launches (`0 -> N` and `N -> 0` on common simulators).                                                                                                                                 |
-| `dispatches[].runs.<sim>.{cycles.{total,kernel},instret.kernel}`                                                                                                                              | `<=` (lower)  | Simulator-agnostic zero-tolerance ratchet on exact sums (FPGA omits `cycles.total`).                                                                                                                            |
+| `dispatches[].runs.<sim>.{cycles.{total,kernel},instret.kernel}`                                                                                                                              | `<=` (lower)  | Simulator-agnostic zero-tolerance ratchet on exact sums (missing leaves stay omitted).                                                                                                                          |
 | `dispatches[].runs.<sim>.memory.{heap_used,stack_peak}`                                                                                                                                       | `<=` (lower)  | Zero-tolerance ratchet on DTCM heap bytes and stack high-water mark.                                                                                                                                            |
 | `dispatches[].runs.<sim>.mem_traffic.ddr.{read_bytes,write_bytes}`                                                                                                                            | `<=` (lower)  | Catches DDR bandwidth and broken DTCM-promotion regressions hidden by 1-IPC MPACT cycles (explicit `0` captured when present).                                                                                  |
 | `target.cpu_features`, `executables`, `summary`, `*_per_run`, health flags, `inst_mix.*`, `mem_traffic.{itcm,dtcm,other}.*`, `work.*`, `lower_bound.*`, `cpi`, `macs_per_cycle`, `slowdown.*` | Excluded      | Dropped by `METRIC_RULES` allowlist (non-monotonic mix/TCM shifts, IR work/lower-bound heuristics, and derived ratios must not churn baselines); tracked in `baseline_test.py`.                                 |
@@ -1043,10 +1147,10 @@ symmetrically into a single `runs: 0 -> N` or `runs: N -> 0` structural diff:
   `.jsonl` files offline without re-running simulators.
 - **Why require all runs to report a counter before emitting `cycles` sums?**
   A dispatch that fails before finishing the workgroup loop omits
-  `cycles.kernel` (while still reporting `cycles.total`), and some targets (such
-  as FPGA) do not report `cycles.total`. Omitting any `cycles` sum that is
-  missing on a constituent run prevents a partial sum from being misread as a
-  complete workload total.
+  `cycles.kernel` (and on backends without a host cycle counter such as FPGA,
+  also omits `cycles.total`). Omitting any `cycles` sum that is missing on a
+  constituent run prevents a partial sum from being misread as a complete
+  workload total.
 - **Why run `iree-run-module` inside `workload_report.py` (`native_test`) rather
   than a build-time `genrule`?** Running simulation and report generation in a
   test target keeps compilation cached as a normal build action while only
@@ -1126,3 +1230,19 @@ symmetrically into a single `runs: 0 -> N` or `runs: N -> 0` structural diff:
 - [ ] Add an opt-in `--stats-collect` CLI flag and `coralnpu_workload_report`
   attribute only if large AOT models hit high MPACT tracing overhead
   (`metrics/tools/workload_report.py`, `metrics/tools/defs.bzl`).
+- [ ] Deduplicate Bazel simulator wiring into one Starlark helper (with
+  `native_test`-only hardware tags and
+  `--iree-scheduling-optimize-bindings=false`) and wire
+  `tests/examples/defs.bzl` for Track 5 FPGA examples
+  (`tests/examples/defs.bzl`, `tests/defs.bzl`, `metrics/tools/defs.bzl`,
+  `tests/fpga/BUILD.bazel`).
+- [ ] Honor per-backend `WaitForTermination(int timeout)` contracts by moving
+  Verilator's `kMaxDispatchCycles` cycle budget out of `simulator.cpp` so FPGA
+  honors millisecond timeouts (`runtime/sim/simulator.cpp`,
+  `runtime/sim/simulator_backend.c`).
+- [ ] Coalesce 4-byte-aligned `.heap` metadata writes (2–4 RMW SPI reads) and
+  reuse one post-run mailbox read across runtime and stats collection
+  (`runtime/sim/simulator_inline.c`, `metrics/runtime/stats_collector.c`).
+- [ ] Implement `CoralNPUSpikeSimulator::ReadCoreState` to expose trap CSRs and
+  `minstret` on Spike for uniform failure reporting
+  (`runtime/sim/spike/simulator.cpp`).

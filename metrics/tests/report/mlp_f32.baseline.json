@@ -17,7 +17,7 @@
     {
       "executable": "main_dispatch_0",
       "name": "main_dispatch_0_matmul_16x32x64_f32",
-      "itcm_used": 2032,
+      "itcm_used": 2048,
       "data_used": 272,
       "tile_grid": {
         "op": "linalg.matmul",
@@ -54,7 +54,7 @@
         "mpact": {
           "runs": 1,
           "cycles": {
-            "total": 1066,
+            "total": 1069,
             "kernel": 776
           },
           "instret": {
@@ -76,7 +76,7 @@
     {
       "executable": "main_dispatch_1",
       "name": "main_dispatch_1_matmul_16x16x32_f32",
-      "itcm_used": 2208,
+      "itcm_used": 2224,
       "data_used": 272,
       "tile_grid": {
         "op": "linalg.matmul",
@@ -113,7 +113,7 @@
         "mpact": {
           "runs": 1,
           "cycles": {
-            "total": 1103,
+            "total": 1106,
             "kernel": 813
           },
           "instret": {
