@@ -13,10 +13,15 @@
 # limitations under the License.
 
 # Workload reports (metrics/tools/defs.bzl): each test prints the report of a
-# workload and writes report.md and report.json to its test outputs
+# workload and writes report.md, report.json, and (when baselined and changed)
+# diff.md to its test outputs
 # (bazel-testlogs/metrics/tests/report/<target>/test.outputs/).
 
-load("//metrics/tools:defs.bzl", "coralnpu_workload_report")
+load(
+    "//metrics/tools:defs.bzl",
+    "coralnpu_update_baselines_suite",
+    "coralnpu_workload_report",
+)
 
 package(
     default_visibility = ["//visibility:public"],
@@ -27,6 +32,7 @@ package(
 coralnpu_workload_report(
     name = "mlp_f32",
     src = "mlp_f32.mlir",
+    baseline = "mlp_f32.baseline.json",
     inputs = [
         "16x64xf32=1",
         "64x32xf32=0.5",
@@ -34,6 +40,11 @@ coralnpu_workload_report(
         "32x16xf32=-0.1",
     ],
     tags = ["ci"],
+)
+
+coralnpu_update_baselines_suite(
+    name = "update_baselines",
+    deps = [":mlp_f32_update_baseline"],
 )
 
 test_suite(

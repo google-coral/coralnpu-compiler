@@ -24,8 +24,19 @@ py_test(
     srcs = ["report_test.py"],
     tags = ["ci"],
     deps = [
+        "//metrics/tools:baseline_lib",
         "//metrics/tools:report_lib",
         "//metrics/tools:workload_report_lib",
+    ],
+)
+
+py_test(
+    name = "baseline_test",
+    srcs = ["baseline_test.py"],
+    tags = ["ci"],
+    deps = [
+        "//metrics/tools:baseline_lib",
+        "//metrics/tools:report_lib",
     ],
 )
 

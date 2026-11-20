@@ -296,7 +296,8 @@ flowchart LR
 The workload report tools in `metrics/tools/` join compile-time
 `coralnpu.metrics.v1` bundles with runtime `coralnpu.stats.v1` JSON Lines traces
 into a unified `coralnpu.report.v1` JSON document and space-aligned Markdown
-tables (`# CoralNPU workload report`):
+tables (`# CoralNPU workload report`), and optionally check reports against
+checked-in `coralnpu.baseline.v1` baselines (`baseline.py`):
 
 ```mermaid
 flowchart LR
@@ -307,6 +308,9 @@ flowchart LR
   STATS --> REPORT
   REPORT --> MD["report.md<br/>(--format=pretty)"]
   REPORT --> JSON["report.json<br/>(coralnpu.report.v1)"]
+  BASE["<name>.baseline.json<br/>(coralnpu.baseline.v1)"] -.->|"optional"| CHECK["baseline.py<br/>(compare_reports)"]
+  JSON -.-> CHECK
+  CHECK -.-> DIFF["diff.md (if changed); exit 1 on regression"]
 ```
 
 - **Exact `(executable, name)` Join Across Compiler and Runtime**: During
@@ -410,26 +414,238 @@ flowchart LR
 
 - **Bazel Workload Report Macro & Runner (`metrics/tools/defs.bzl`,
   `metrics/tools/workload_report.py`)**:
-  `coralnpu_workload_report` compiles the `.mlir` source via
-  `coralnpu_bytecode_module(..., metrics_name = "<name>.metrics.json")` and
-  defines a `native_test` running `//metrics/tools:workload_report` on the
-  configured `simulators` (default `["mpact"]`, tagged `driver=coralnpu`,
-  `simulator=<sim>`, `target=coralnpu`). Before each simulator run,
-  `workload_report.py` removes any existing `stats_<simulator>.jsonl` in
-  `--output-dir` (default `$TEST_UNDECLARED_OUTPUTS_DIR`, because
-  `stats_writer.c` opens stats files in `"a"` append mode) and strips ambient
-  `CORALNPU_SIMULATOR` and `CORALNPU_STATS_*` environment variables. It then
-  runs `iree-run-module` with
-  `--coralnpu_stats_format=json --coralnpu_stats_collect=stack`, writes
-  `report.md` and `report.json` on exit `0` or `1` (even if a run failed), and
-  exits with `0` (no problems), `1` (`iree-run-module` non-zero exit, simulator
-  stats read/parse failure, or `find_problems` errors), or `2`
-  (unreadable/malformed `--compiler-metrics` bundles or bundle/stats footprint
-  mismatches; standalone `report.py` exits with `2` on any unreadable or
-  inconsistent bundle or stats input). Behavior is verified by
-  `//metrics/tests/tools:report_test` and `//metrics/tests/report:mlp_f32`.
+  - *Macro & Simulator Libraries*: `coralnpu_workload_report` validates that
+    `simulators` is non-empty (default `["mpact"]`), compiles the `.mlir`
+    source via `coralnpu_bytecode_module(..., metrics_name =
+    "<name>.metrics.json")`, and defines a `native_test` running
+    `//metrics/tools:workload_report` on `simulators`. Each test is tagged with
+    `driver=coralnpu`, `simulator=<sim>`, and `target=coralnpu`. For
+    shared-library simulators (`verilator`, `spike`, `fpga`), the macro passes
+    repeatable `--simulator-lib=$(rootpath <lib>.so)` arguments so
+    `workload_report.py` scopes `LD_LIBRARY_PATH` to `iree-run-module` only.
+  - *Execution & Outputs*: Up front (for fast `exit 2`), `workload_report.py`
+    loads `--compiler-metrics` and (when set) `--baseline` via
+    `baseline.load_baseline()`. Before each run, it clears stale
+    `stats_<simulator>.jsonl` in `--output-dir` (default
+    `$TEST_UNDECLARED_OUTPUTS_DIR`) and strips ambient `CORALNPU_SIMULATOR` and
+    `CORALNPU_STATS_*` variables. It runs `iree-run-module` with
+    `--coralnpu_stats_format=json --coralnpu_stats_collect=stack`, attaches any
+    non-empty runner or report health errors to `report.json` under the
+    additive `"problems"` key (omitted when healthy), and writes `report.md`,
+    `report.json`, and `diff.md` (when `--baseline` differs). It prints
+    `report.md` and the `"Wrote ..."` status line to `stdout`, and prints
+    baseline diffs and refresh hints to `stderr`.
+  - *Exit Codes & Verification*: `workload_report.py` exits `0` on pass or pure
+    improvement, `1` on simulator, stats-parse, `find_problems`, regression, or
+    structural-drift failures, and `2` on unreadable/invalid bundles, footprint
+    mismatches, or unreadable/malformed/wrong-schema `--baseline`. Standalone
+    `report.py` also exits `2` on unreadable or inconsistent inputs. Verified
+    by `//metrics/tests/tools:report_test`,
+    `//metrics/tests/tools:baseline_test`, and `//metrics/tests/report:mlp_f32`.
 
-### 3.3 Why Not Alternative Report Designs
+### 3.3 Baseline Ratcheting, Diffing & Refresh (`metrics/tools/baseline.py`)
+
+`metrics/tools/baseline.py` (`//metrics/tools:baseline_lib`,
+`//metrics/tools:baseline`, depending on `:report_lib`) handles presubmit
+regression gating, offline A/B report diffing, and baseline extraction without
+coupling to `iree-run-module`. It reuses `format_table` and `dispatch_names`
+from `report.py`, deduplicating `(executable, name)` across both sides before
+computing display names. A 1-line status count summary precedes the diff tables.
+
+#### Rule-Projected Baseline Schema (`coralnpu.baseline.v1`)
+
+A single declarative `METRIC_RULES` allowlist drives both projection
+(`extract_baseline`) and comparison (`compare_reports`). Checked-in baselines
+keep only deterministic, actively checked keys: `schema`, core `target` fields,
+sorted `simulators`, and `dispatches` sorted by `(executable, name)`. Each
+dispatch sorts its `runs` keys and omits empty sub-dicts. Projection drops
+derived, health-only, and volatile subtrees: `target.cpu_features`,
+`executables`, `summary`, `in_bundle`, `failures`, `stack_overflow`,
+`*_per_run`, and unlisted future timings such as FPGA host-SPI latencies.
+Baselines serialize with standard `json.dumps(..., indent=2)` (124 lines for
+2-dispatch `mlp_f32` vs. 209 lines for raw `report.json`):
+
+```json
+{
+  "schema": "coralnpu.baseline.v1",
+  "target": {
+    "triple": "riscv32-unknown-unknown-eabi-elf",
+    "abi": "ilp32",
+    "vlen": 128,
+    "float": true,
+    "zvt": true,
+    "itcm_kb": 8,
+    "dtcm_kb": 32,
+    "num_vector_registers": 32
+  },
+  "simulators": [
+    "mpact"
+  ],
+  "dispatches": [
+    {
+      "executable": "main_dispatch_0",
+      "name": "main_dispatch_0_matmul_16x32x64_f32",
+      "itcm_used": 2032,
+      "data_used": 272,
+      "tile_grid": {
+        "op": "linalg.matmul",
+        "loops": [
+          16,
+          32,
+          64
+        ],
+        "workgroup": [
+          16,
+          32,
+          64
+        ],
+        "dtcm": [
+          16,
+          32,
+          64
+        ],
+        "vector": [
+          16,
+          32,
+          1
+        ],
+        "zvt_grid": [
+          1,
+          2
+        ]
+      },
+      "zvt": {
+        "candidate": true,
+        "lowered": true
+      },
+      "runs": {
+        "mpact": {
+          "runs": 1,
+          "cycles": {
+            "total": 1066,
+            "kernel": 776
+          },
+          "instret": {
+            "kernel": 767
+          },
+          "memory": {
+            "heap_used": 4144,
+            "stack_peak": 140
+          }
+        }
+      }
+    }
+  ]
+}
+```
+
+#### Metric Policies, Health Gating & Forward Compatibility
+
+`compare_reports(before, after)` is pure and mode-free; callers decide exit
+codes. It partitions differences into three buckets: `regressions` (directional
+regressions and missing baselined dispatch keys), `structural`, and
+`improvements`. The `structural` bucket covers `target.*` value mismatches,
+missing `target.*` keys, symmetric `target.{vlen,itcm_kb}` presence diffs,
+simulator-set and dispatch-set diffs, exact (`==`) mismatches, and
+`runs: 0 <-> N` transitions. Boolean `>=` diffs render as state transitions
+(`false -> true` or `true -> false`). Both simulator sets and dispatch sets
+partition into `common`, `added`, and `removed`. Top-level diffs report `added`
+and `removed` entries once. Per-dispatch `runs.<sim>` comparisons run over
+common dispatches and common simulators only, collapsing one-sided absence
+symmetrically into a single `runs: 0 -> N` or `runs: N -> 0` structural diff:
+
+| Scope & Key Path                                                           | Rule          | Purpose                                                                                                         |
+| :------------------------------------------------------------------------- | :------------ | :-------------------------------------------------------------------------------------------------------------- |
+| `target.{triple,abi,vlen,float,zvt,itcm_kb,dtcm_kb,num_vector_registers}`  | `==` (exact)  | Prevents apples-to-oranges comparisons across target configs (`vlen` and `itcm_kb` enforce symmetric presence). |
+| `simulators`                                                               | Exact set     | Reports added or removed simulators once at top level; prevents newly added CI simulators going unguarded.      |
+| `dispatches[]` `(executable, name)` set                                    | Exact set     | Missing dispatch catches accidental host offload; added dispatch catches accidental un-fusion.                  |
+| `dispatches[].tile_grid.{op,loops,workgroup,dtcm,vector,zvt_grid}`         | `==` (exact)  | Catches unintended tile shifts, including DTCM tile changes hidden by 1-IPC MPACT.                              |
+| `dispatches[].zvt.candidate`                                               | `==` (exact)  | Structural Zvt classification; avoids calling newly missed candidates (`false -> true`) a win.                  |
+| `dispatches[].zvt.lowered`                                                 | `>=` (higher) | Fails on dropped Zvt lowering (`true -> false`); treats `false -> true` as an improvement.                      |
+| `dispatches[].{itcm_used,data_used}`                                       | `<=` (lower)  | Zero-tolerance ratchet on static ELF ITCM and DTCM bytes.                                                       |
+| `dispatches[].runs.<sim>.runs`                                             | `==` (exact)  | Catches skipped or extra launches (`0 -> N` and `N -> 0` on common simulators).                                 |
+| `dispatches[].runs.<sim>.{cycles.{total,kernel},instret.kernel}`           | `<=` (lower)  | Simulator-agnostic zero-tolerance ratchet on exact sums (FPGA omits `cycles.total`).                            |
+| `dispatches[].runs.<sim>.memory.{heap_used,stack_peak}`                    | `<=` (lower)  | Zero-tolerance ratchet on DTCM heap bytes and stack high-water mark.                                            |
+| `target.cpu_features`, `executables`, `summary`, `*_per_run`, health flags | Excluded      | Dropped by `METRIC_RULES` allowlist during projection; tracked in `baseline_test.py` completeness checks.       |
+
+- **Forward Compatibility**: Comparison walks only keys present in `before`,
+  with two symmetric exceptions: existing v1 optional hardware keys
+  (`target.vlen` and `target.itcm_kb`) and `dispatches[].runs.<sim>` on common
+  dispatches and simulators. New fields in `after` (including
+  `tile_grid.zvt_grid` on `zvt.lowered: false -> true`) are ignored until
+  refreshed. Missing baselined dispatch keys fail as regressions, while missing
+  `target.*` keys and added `target.vlen` or `target.itcm_kb` keys classify as
+  structural. Future metrics register in `METRIC_RULES`, and countable
+  regression metrics emit explicit `0` so baselines capture the key and ratchet
+  any later `0 -> N` increase.
+- **Input Validation & Health Gating**: On load, `baseline.py` rejects
+  unreadable files, invalid JSON, non-finite floats (`NaN`/`Infinity`), wrong
+  `schema`, malformed `baseline.v1` container shapes, and duplicate
+  `(executable, name)` dispatch keys up front (`exit 2`); `_project_tree`
+  omits `null` leaves, and `_compare_leaf` classifies in-memory `None`,
+  non-finite floats, and bool-vs-int mismatches as `structural`. For
+  `report.v1` health gating (`update` and `diff --check`), `check_report_health`
+  surfaces any runner-recorded `problems` in `report.json`, runs
+  `report.find_problems(doc, [])`, and verifies that `simulators` and
+  `dispatches` are non-empty (`exit 1` when unhealthy; warning and `exit 0` in
+  informational `diff`). `baseline_test.py` verifies that `METRIC_RULES` plus
+  its test-local exclusion list cover every leaf emitted by
+  `report.build_report` on a canonical fixture.
+- **One-Way Ratchet Policy**: Pure improvements pass (`exit 0`) and print an
+  `Improvements` table plus the refresh hint to `stderr`. This keeps
+  optimization CLs green without cross-author baseline churn.
+
+#### Offline CLI, CI Artifact Refresh & Bazel Updater Rules (`defs.bzl`)
+
+- **Standalone CLI (`//metrics/tools:baseline`)**: Under `bazel run`, relative
+  CLI paths resolve against `BUILD_WORKING_DIRECTORY`.
+  - `baseline.py diff <before.json> <after.json> [--check]`: Accepts
+    `coralnpu.baseline.v1` or `coralnpu.report.v1` inputs (auto-projecting
+    `report.v1`). Writes Markdown diffs to `stdout` and warnings or errors to
+    `stderr`. Informational `diff` warns on unhealthy `report.v1` inputs,
+    renders the diff, and exits `0` (`2` on unreadable files, bad JSON, or wrong
+    `schema`). With `--check`, unhealthy `report.v1` inputs on either side skip
+    comparison and exit `1`; otherwise it exits `1` on any regression or
+    structural diff.
+  - `baseline.py update <report.json> [--output <baseline.json>]`: Requires
+    `schema == "coralnpu.report.v1"` (`exit 2` otherwise) and validates report
+    health (`exit 1`). Without `--output`, prints baseline JSON to `stdout`.
+    With `--output`, skips writing when the existing file text matches the new
+    JSON. Otherwise, if an existing baseline loads cleanly it prints the metric
+    delta to `stderr`, creates missing parent directories, and writes the new
+    file directly. This lets developers refresh CI-only FPGA baselines from
+    downloaded `test.outputs/report.json` without local hardware.
+- **Bazel Macro & Target-Config Updater Suite (`defs.bzl`)**:
+  - Setting `baseline = "<file>.baseline.json"` (validated as a safe
+    package-local relative filename without leading `/`/`@`, `:`, `..`,
+    whitespace, or shell metacharacters) on `coralnpu_workload_report` wires
+    `--baseline=$(rootpath <file>)` and shell-quoted repeatable `--update-hint`
+    flags into `native_test`. Every baselined target gets `bazel run
+    --config=dev //<pkg>:<name>_update_baseline`; targets including `"fpga"`
+    add a second offline `bazel run --config=dev //metrics/tools:baseline --
+    update ...` hint.
+  - It also emits a `manual` target-config (`cfg = "target"`)
+    `<name>_update_baseline` Bash wrapper (with `allow_empty = False` on
+    `simulators`) that omits `"ci"` tags and omits
+    `baseline` from `data` so new baselines bootstrap cleanly. The wrapper
+    merges its script and tool runfiles under Bazel's `bazel run` contract: it
+    requires `BUILD_WORKSPACE_DIRECTORY`, clears stale runfiles-manifest
+    variables, and exports `RUNFILES_DIR` only when unset and its own
+    `.runfiles` directory exists. It executes `workload_report` from runfiles
+    (discarding `stdout`) into a cleaned temp directory, then invokes `baseline
+    update` from runfiles with `--output
+    "$BUILD_WORKSPACE_DIRECTORY/<pkg>/<baseline>"`.
+  - `coralnpu_update_baselines_suite(name, deps, tags = [])` wraps a private
+    target-config rule (`tags = ["manual"]`, rejecting empty `deps` and
+    non-executable targets) without a custom provider. It merges full child
+    `default_runfiles` objects via `merge_all` (preserving symlinks and root
+    symlinks for Bzlmod Python and C++ tools). It runs the same `bazel run`
+    runfiles preamble so child Python tools inherit the suite's `.runfiles`
+    directory, executes every child updater, and prints a pass/fail summary. The
+    rule is backend-agnostic; default local suites omit `manual` FPGA targets
+    from `deps`.
+
+### 3.4 Why Not Alternative Report & Baseline Designs
 
 - **Why split `report.py` (offline merger) from `workload_report.py` (simulator
   runner) instead of merging inside `metrics/runtime/` C?** Keeping report
@@ -448,6 +664,23 @@ flowchart LR
   test target keeps compilation cached as a normal build action while only
   executing the simulator during `bazel test`. It also still writes `report.md`
   and `report.json` to `$TEST_UNDECLARED_OUTPUTS_DIR` when a dispatch fails.
+- **Why project `coralnpu.baseline.v1` instead of checking in raw
+  `coralnpu.report.v1` JSON?** Raw `report.json` duplicates static memory and
+  cycle metrics across `executables`, `dispatches`, `*_per_run`, and `summary`,
+  and includes churning `target.cpu_features` metadata (209 lines for 2
+  dispatches in `mlp_f32`). Projecting only rule-checked deterministic keys
+  shrinks `mlp_f32` to 124 lines using standard `json.dumps`, gives 1-hunk
+  Gerrit diffs, and keeps volatile FPGA timings out of Git, while dual-schema
+  comparison still supports offline A/B diffs of raw `report.json` files.
+- **Why use a target-config Starlark wrapper rule + `--simulator-lib` for
+  baseline refresh instead of `native_binary` or `tests/defs.bzl`'s
+  `cfg = "exec"`?** `@bazel_skylib`'s `native_binary` only symlinks `src` and
+  drops `args` inside a suite script, while `tests/defs.bzl`'s `cfg = "exec"`
+  would rebuild `iree-run-module` and MPACT under `.bazelrc`'s `--host_copt`
+  flags. Passing `--simulator-lib=$(rootpath <lib>.so)` to `workload_report.py`
+  eliminates hardcoded Bzlmod `LD_LIBRARY_PATH` guesses from both `native_test`
+  and the wrapper. Routing refresh through `workload_report` -> `baseline
+  update` keeps `workload_report.py` strictly read-only with one refresh path.
 
 ---
 
@@ -466,6 +699,12 @@ flowchart LR
 - [ ] Add dynamic instruction mix and runtime-weighted Zvt execution rate to
   runtime stats and workload reports (`metrics/runtime/`,
   `metrics/tools/report.py`).
-- [ ] Add optional performance and memory threshold checks to
-  `workload_report.py` (`metrics/tools/workload_report.py`,
-  `metrics/tools/defs.bzl`).
+- [ ] Add opt-in strict or staleness-threshold improvement gating (e.g.,
+  `>= 5%` speedup or `zvt.lowered: false -> true`) once pinned benchmark suites
+  land (`metrics/tools/baseline.py`, `metrics/tools/defs.bzl`).
+- [ ] Add positive per-simulator cycle tolerance margins for DDR4 FPGA jitter
+  while keeping `instret.kernel`, `tile_grid`, `zvt`, and memory at zero
+  tolerance (`metrics/tools/baseline.py`, `metrics/tools/defs.bzl`).
+- [ ] Add concurrent execution across suite updaters and optional hash-verified
+  `--from-testlogs` harvesting once larger Verilator and AOT benchmark suites
+  land (`metrics/tools/defs.bzl`, `metrics/tools/workload_report.py`).

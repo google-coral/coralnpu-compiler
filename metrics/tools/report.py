@@ -352,7 +352,7 @@ def _percent(rate):
   return "n/a" if rate is None else f"{rate * 100:.1f}%"
 
 
-def _table(header, rows):
+def format_table(header, rows):
   """Returns a space-aligned text table in a fenced code block."""
   cells = [header] + [[_fmt(cell) for cell in row] for row in rows]
   widths = [max(len(row[i]) for row in cells) for i in range(len(header))]
@@ -399,7 +399,7 @@ def _fmt_zvt(zvt):
   return candidate if candidate == lowered else f"{candidate}/{lowered}"
 
 
-def _dispatch_names(dispatches):
+def dispatch_names(dispatches):
   """Returns the display name of each dispatch, qualified when non-unique."""
   counts = {}
   for dispatch in dispatches:
@@ -415,7 +415,7 @@ def _dispatch_names(dispatches):
 
 def _dispatch_rows(report):
   """Returns the rows of the dispatch table: one per dispatch and simulator."""
-  names = _dispatch_names(report["dispatches"])
+  names = dispatch_names(report["dispatches"])
   rows = []
   for dispatch in report["dispatches"]:
     name = names[(dispatch["executable"], dispatch["name"])]
@@ -447,7 +447,7 @@ def _dispatch_rows(report):
 
 def _tile_grid_rows(report):
   """Returns the rows of the tile grid table: one per dispatch with a tile_grid."""
-  names = _dispatch_names(report["dispatches"])
+  names = dispatch_names(report["dispatches"])
   rows = []
   for dispatch in report["dispatches"]:
     grid = dispatch.get("tile_grid")
@@ -477,7 +477,7 @@ def format_pretty(report):
       "(\"!\" for an overflow), and whether the root op is a Zvt "
       "candidate and lowered to Zvt (\"cand/low\" when they differ).\n\n")
   out.append(
-      _table([
+      format_table([
           "dispatch", "simulator", "runs", "failed", "cycles", "kernel",
           "kinstret", "itcm", "data", "heap", "stack", "zvt"
       ], _dispatch_rows(report)))
@@ -488,7 +488,7 @@ def format_pretty(report):
                "vector tile sizes; the Zvt grid is the number of 16x16 Zvt "
                "tiles of a vector tile along M and N.\n\n")
     out.append(
-        _table(
+        format_table(
             ["dispatch", "op", "loops", "workgroup", "dtcm", "vector", "zvt"],
             rows))
   return "".join(out)

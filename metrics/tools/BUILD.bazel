@@ -34,9 +34,25 @@ py_binary(
 )
 
 py_library(
+    name = "baseline_lib",
+    srcs = ["baseline.py"],
+    deps = [":report_lib"],
+)
+
+# Diffs workload reports or baselines, and updates checked-in baselines.
+py_binary(
+    name = "baseline",
+    srcs = ["baseline.py"],
+    deps = [":report_lib"],
+)
+
+py_library(
     name = "workload_report_lib",
     srcs = ["workload_report.py"],
-    deps = [":report_lib"],
+    deps = [
+        ":baseline_lib",
+        ":report_lib",
+    ],
 )
 
 # Runs a module with the runtime stats and writes its report; the test of
@@ -44,5 +60,8 @@ py_library(
 py_binary(
     name = "workload_report",
     srcs = ["workload_report.py"],
-    deps = [":report_lib"],
+    deps = [
+        ":baseline_lib",
+        ":report_lib",
+    ],
 )

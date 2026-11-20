@@ -1,0 +1,124 @@
+{
+  "schema": "coralnpu.baseline.v1",
+  "target": {
+    "triple": "riscv32-unknown-unknown-eabi-elf",
+    "abi": "ilp32",
+    "vlen": 128,
+    "float": true,
+    "zvt": true,
+    "itcm_kb": 8,
+    "dtcm_kb": 32,
+    "num_vector_registers": 32
+  },
+  "simulators": [
+    "mpact"
+  ],
+  "dispatches": [
+    {
+      "executable": "main_dispatch_0",
+      "name": "main_dispatch_0_matmul_16x32x64_f32",
+      "itcm_used": 2032,
+      "data_used": 272,
+      "tile_grid": {
+        "op": "linalg.matmul",
+        "loops": [
+          16,
+          32,
+          64
+        ],
+        "workgroup": [
+          16,
+          32,
+          64
+        ],
+        "dtcm": [
+          16,
+          32,
+          64
+        ],
+        "vector": [
+          16,
+          32,
+          1
+        ],
+        "zvt_grid": [
+          1,
+          2
+        ]
+      },
+      "zvt": {
+        "candidate": true,
+        "lowered": true
+      },
+      "runs": {
+        "mpact": {
+          "runs": 1,
+          "cycles": {
+            "total": 1066,
+            "kernel": 776
+          },
+          "instret": {
+            "kernel": 767
+          },
+          "memory": {
+            "heap_used": 4144,
+            "stack_peak": 140
+          }
+        }
+      }
+    },
+    {
+      "executable": "main_dispatch_1",
+      "name": "main_dispatch_1_matmul_16x16x32_f32",
+      "itcm_used": 2208,
+      "data_used": 272,
+      "tile_grid": {
+        "op": "linalg.matmul",
+        "loops": [
+          16,
+          16,
+          32
+        ],
+        "workgroup": [
+          16,
+          16,
+          32
+        ],
+        "dtcm": [
+          16,
+          16,
+          32
+        ],
+        "vector": [
+          16,
+          16,
+          1
+        ],
+        "zvt_grid": [
+          1,
+          1
+        ]
+      },
+      "zvt": {
+        "candidate": true,
+        "lowered": true
+      },
+      "runs": {
+        "mpact": {
+          "runs": 1,
+          "cycles": {
+            "total": 1103,
+            "kernel": 813
+          },
+          "instret": {
+            "kernel": 804
+          },
+          "memory": {
+            "heap_used": 4144,
+            "stack_peak": 528
+          }
+        }
+      }
+    }
+  ]
+}

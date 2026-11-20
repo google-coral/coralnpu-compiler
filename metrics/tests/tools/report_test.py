@@ -13,11 +13,16 @@
 # limitations under the License.
 """Tests the workload report (metrics/tools/report.py) on synthetic inputs."""
 
+import contextlib
+import copy
+import io
 import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 
+from metrics.tools import baseline
 from metrics.tools import report
 from metrics.tools import workload_report
 
@@ -83,6 +88,27 @@ def make_record(executable, name, code="OK", simulator="mpact", **values):
   }
   record.update(values)
   return record
+
+
+def _write_fake_runner(path, record, extra_lines=()):
+  """Writes an executable fake iree-run-module shell script at |path|."""
+  record_json = json.dumps(record)
+  lines = [
+      "#!/bin/sh",
+      *extra_lines,
+      "for arg in \"$@\"; do",
+      "  case \"$arg\" in",
+      "    --coralnpu_stats_file=*) file=\"${arg#*=}\" ;;",
+      "    --fail) fail=1 ;;",
+      "  esac",
+      "done",
+      f"printf '%s\\n' '{record_json}' >> \"$file\"",
+      "exit ${fail:-0}",
+  ]
+  with open(path, "w") as f:
+    f.write("\n".join(lines) + "\n")
+  os.chmod(path, 0o755)
+  return path
 
 
 class ReportTest(unittest.TestCase):
@@ -351,19 +377,8 @@ class ReportTest(unittest.TestCase):
       bundles_path = os.path.join(tmp, "bundles.json")
       with open(bundles_path, "w") as f:
         json.dump(make_bundle("a", [("d", True, True)]), f)
-      runner_path = os.path.join(tmp, "fake_run_module.sh")
-      record = json.dumps(make_record("a", "d"))
-      with open(runner_path, "w") as f:
-        f.write("#!/bin/sh\n"
-                "for arg in \"$@\"; do\n"
-                "  case \"$arg\" in\n"
-                "    --coralnpu_stats_file=*) file=\"${arg#*=}\" ;;\n"
-                "    --fail) fail=1 ;;\n"
-                "  esac\n"
-                "done\n"
-                f"printf '%s\\n' '{record}' >> \"$file\"\n"
-                "exit ${fail:-0}\n")
-      os.chmod(runner_path, 0o755)
+      runner_path = _write_fake_runner(os.path.join(tmp, "fake_run_module.sh"),
+                                       make_record("a", "d"))
       # Unreadable bundle returns 2.
       self.assertEqual(
           workload_report.main([
@@ -398,6 +413,255 @@ class ReportTest(unittest.TestCase):
           ]), 1)
       self.assertTrue(os.path.exists(os.path.join(tmp, "report.md")))
       self.assertTrue(os.path.exists(os.path.join(tmp, "report.json")))
+
+  def test_workload_report_simulator_lib_scoping(self):
+    """Tests --simulator-lib scopes LD_LIBRARY_PATH to iree-run-module only."""
+    with tempfile.TemporaryDirectory() as tmp:
+      bundles_path = os.path.join(tmp, "bundles.json")
+      with open(bundles_path, "w") as f:
+        json.dump(make_bundle("a", [("d", True, True)]), f)
+      lib_dir_a = os.path.join(tmp, "sim_a")
+      lib_dir_b = os.path.join(tmp, "sim_b")
+      os.makedirs(lib_dir_a)
+      os.makedirs(lib_dir_b)
+      lib_a = os.path.join(lib_dir_a, "liba.so")
+      lib_b = os.path.join(lib_dir_b, "libb.so")
+      capture_path = os.path.join(tmp, "ld_path.txt")
+      runner_path = _write_fake_runner(
+          os.path.join(tmp, "fake_run_module.sh"),
+          make_record("a", "d"),
+          extra_lines=(f"printf '%s' \"$LD_LIBRARY_PATH\" > '{capture_path}'",),
+      )
+
+      with mock.patch.dict(os.environ, {"LD_LIBRARY_PATH": "/existing/lib"}):
+        code = workload_report.main([
+            f"--run-module={runner_path}",
+            "--module=m.vmfb",
+            f"--compiler-metrics={bundles_path}",
+            f"--simulator-lib={lib_a}",
+            f"--simulator-lib={lib_b}",
+            f"--simulator-lib={lib_a}",
+            f"--output-dir={tmp}",
+        ])
+        self.assertEqual(code, 0)
+        # Parent process environment stays untouched.
+        self.assertEqual(os.environ["LD_LIBRARY_PATH"], "/existing/lib")
+
+      with open(capture_path) as f:
+        child_ld = f.read()
+      self.assertEqual(child_ld,
+                       os.pathsep.join([lib_dir_a, lib_dir_b, "/existing/lib"]))
+
+      # Unset LD_LIBRARY_PATH must not produce a trailing ":" entry.
+      env_without_ld = {
+          k: v for k, v in os.environ.items() if k != "LD_LIBRARY_PATH"
+      }
+      with mock.patch.dict(os.environ, env_without_ld, clear=True):
+        code = workload_report.main([
+            f"--run-module={runner_path}",
+            "--module=m.vmfb",
+            f"--compiler-metrics={bundles_path}",
+            f"--simulator-lib={lib_a}",
+            f"--simulator-lib={lib_b}",
+            f"--output-dir={tmp}",
+        ])
+        self.assertEqual(code, 0)
+        self.assertNotIn("LD_LIBRARY_PATH", os.environ)
+      with open(capture_path) as f:
+        self.assertEqual(f.read(), os.pathsep.join([lib_dir_a, lib_dir_b]))
+
+  def test_workload_report_baseline_pass_improvement_and_regression(self):
+    """Tests --baseline exit codes, diff.md output, stdout/stderr, and hints."""
+    with tempfile.TemporaryDirectory() as tmp:
+      bundle = make_bundle("a", [("d", True, True)])
+      bundles_path = os.path.join(tmp, "bundles.json")
+      with open(bundles_path, "w") as f:
+        json.dump(bundle, f)
+
+      base_record = make_record("a", "d", cycles={"total": 200, "kernel": 150})
+      base_doc = baseline.extract_baseline(
+          report.build_report([bundle], [base_record]))
+      baseline_path = os.path.join(tmp, "model.baseline.json")
+      with open(baseline_path, "w") as f:
+        f.write(baseline.format_baseline(base_doc))
+
+      def run_with_cycles(total_cycles):
+        """Runs workload_report with a fake runner emitting |total_cycles|."""
+        runner_path = _write_fake_runner(
+            os.path.join(tmp, "fake_run_module.sh"),
+            make_record("a", "d", cycles={
+                "total": total_cycles,
+                "kernel": 150
+            }),
+        )
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(
+            stderr):
+          code = workload_report.main([
+              f"--run-module={runner_path}",
+              "--module=m.vmfb",
+              f"--compiler-metrics={bundles_path}",
+              f"--baseline={baseline_path}",
+              "--update-hint=bazel run --config=dev //pkg:t_update_baseline",
+              "--update-hint=bazel run --config=dev //metrics/tools:baseline -- update <report.json>",
+              f"--output-dir={tmp}",
+          ])
+        return code, stdout.getvalue(), stderr.getvalue()
+
+      # 1. Exact match: exit 0, no diff.md, "Wrote ..." on stdout.
+      code, stdout, stderr = run_with_cycles(200)
+      self.assertEqual(code, 0)
+      self.assertFalse(os.path.exists(os.path.join(tmp, "diff.md")))
+      self.assertIn("Wrote report.md and report.json", stdout)
+      self.assertNotIn("Wrote ", stderr)
+      self.assertNotIn("Baseline diff:", stderr)
+
+      # 2. Pure improvement: exit 0, writes diff.md, hints + table on stderr.
+      code, stdout, stderr = run_with_cycles(180)
+      self.assertEqual(code, 0)
+      self.assertTrue(os.path.exists(os.path.join(tmp, "diff.md")))
+      self.assertIn("Wrote report.md, report.json and diff.md", stdout)
+      self.assertIn("## Improvements", stderr)
+      self.assertIn("bazel run --config=dev //pkg:t_update_baseline", stderr)
+      self.assertIn("//metrics/tools:baseline -- update <report.json>", stderr)
+
+      # 3. Regression: exit 1, writes report.md, report.json, diff.md.
+      code, stdout, stderr = run_with_cycles(220)
+      self.assertEqual(code, 1)
+      self.assertTrue(os.path.exists(os.path.join(tmp, "report.md")))
+      self.assertTrue(os.path.exists(os.path.join(tmp, "report.json")))
+      self.assertTrue(os.path.exists(os.path.join(tmp, "diff.md")))
+      self.assertIn("## Regressions", stderr)
+      self.assertIn("bazel run --config=dev //pkg:t_update_baseline", stderr)
+
+      # 4. Structural-only drift (e.g., target dtcm_kb change): reset the runner
+      #    to baseline cycles so only structural diffs trigger exit 1.
+      structural_base = copy.deepcopy(base_doc)
+      structural_base["target"]["dtcm_kb"] = 64
+      structural_path = os.path.join(tmp, "structural.baseline.json")
+      with open(structural_path, "w") as f:
+        f.write(baseline.format_baseline(structural_base))
+      runner_path = _write_fake_runner(
+          os.path.join(tmp, "fake_run_module.sh"),
+          make_record("a", "d", cycles={
+              "total": 200,
+              "kernel": 150
+          }),
+      )
+      stderr = io.StringIO()
+      with contextlib.redirect_stdout(
+          io.StringIO()), contextlib.redirect_stderr(stderr):
+        code = workload_report.main([
+            f"--run-module={runner_path}",
+            "--module=m.vmfb",
+            f"--compiler-metrics={bundles_path}",
+            f"--baseline={structural_path}",
+            f"--output-dir={tmp}",
+        ])
+      self.assertEqual(code, 1)
+      self.assertTrue(os.path.exists(os.path.join(tmp, "diff.md")))
+      self.assertIn("## Structural", stderr.getvalue())
+      self.assertNotIn("## Regressions", stderr.getvalue())
+
+      # 5. Returning to exact match removes stale diff.md and omits `problems`.
+      code, _, _ = run_with_cycles(200)
+      self.assertEqual(code, 0)
+      self.assertFalse(os.path.exists(os.path.join(tmp, "diff.md")))
+      with open(os.path.join(tmp, "report.json")) as f:
+        self.assertNotIn("problems", json.load(f))
+
+  def test_workload_report_baseline_invalid_and_skips_diff_on_failure(self):
+    """Tests fast exit 2 on invalid --baseline and diff skip on simulator failure."""
+    with tempfile.TemporaryDirectory() as tmp:
+      bundle = make_bundle("a", [("d", True, True)])
+      bundles_path = os.path.join(tmp, "bundles.json")
+      with open(bundles_path, "w") as f:
+        json.dump(bundle, f)
+
+      sentinel_path = os.path.join(tmp, "ran.txt")
+      runner_path = _write_fake_runner(
+          os.path.join(tmp, "fake_run_module.sh"),
+          make_record("a", "d", cycles={"total": 999}),
+          extra_lines=(f"touch '{sentinel_path}'",),
+      )
+
+      # Report.v1 or unreadable --baseline exits 2 BEFORE invoking simulator.
+      wrong_schema_path = os.path.join(tmp, "report_as_baseline.json")
+      with open(wrong_schema_path, "w") as f:
+        json.dump(report.build_report([bundle], []), f)
+      for bad_path in (os.path.join(tmp, "missing.json"), wrong_schema_path):
+        code = workload_report.main([
+            f"--run-module={runner_path}",
+            "--module=m.vmfb",
+            f"--compiler-metrics={bundles_path}",
+            f"--baseline={bad_path}",
+            f"--output-dir={tmp}",
+        ])
+        self.assertEqual(code, 2)
+        self.assertFalse(os.path.exists(sentinel_path))
+
+      # Simulator failure with valid baseline exits 1, removes stale diff.md,
+      # and skips baseline diff.
+      valid_base = baseline.extract_baseline(
+          report.build_report([bundle],
+                              [make_record("a", "d", cycles={"total": 100})]))
+      baseline_path = os.path.join(tmp, "valid.baseline.json")
+      with open(baseline_path, "w") as f:
+        f.write(baseline.format_baseline(valid_base))
+      stale_diff = os.path.join(tmp, "diff.md")
+      with open(stale_diff, "w") as f:
+        f.write("stale\n")
+      stderr = io.StringIO()
+      with contextlib.redirect_stderr(stderr):
+        code = workload_report.main([
+            f"--run-module={runner_path}",
+            "--module=m.vmfb",
+            f"--compiler-metrics={bundles_path}",
+            f"--baseline={baseline_path}",
+            "--flag=--fail",
+            f"--output-dir={tmp}",
+        ])
+      self.assertEqual(code, 1)
+      self.assertTrue(os.path.exists(os.path.join(tmp, "report.md")))
+      self.assertTrue(os.path.exists(os.path.join(tmp, "report.json")))
+      self.assertFalse(os.path.exists(stale_diff))
+      self.assertNotIn("Baseline diff:", stderr.getvalue())
+      # Runner failure is recorded in report.json so offline baseline checks
+      # reject artifacts from crashed runs.
+      with open(os.path.join(tmp, "report.json")) as f:
+        failed_report = json.load(f)
+      self.assertTrue(failed_report.get("problems"))
+      self.assertTrue(baseline.check_report_health(failed_report))
+
+      # Exit-0 simulator with a health problem (stack overflow) also skips diff
+      # and clears any stale diff.md.
+      overflow_runner = _write_fake_runner(
+          os.path.join(tmp, "overflow_run_module.sh"),
+          make_record("a",
+                      "d",
+                      cycles={"total": 999},
+                      memory={"stack": {
+                          "peak": 4096,
+                          "overflow": True
+                      }}),
+      )
+      with open(stale_diff, "w") as f:
+        f.write("stale\n")
+      stderr = io.StringIO()
+      with contextlib.redirect_stdout(
+          io.StringIO()), contextlib.redirect_stderr(stderr):
+        code = workload_report.main([
+            f"--run-module={overflow_runner}",
+            "--module=m.vmfb",
+            f"--compiler-metrics={bundles_path}",
+            f"--baseline={baseline_path}",
+            f"--output-dir={tmp}",
+        ])
+      self.assertEqual(code, 1)
+      self.assertFalse(os.path.exists(stale_diff))
+      self.assertIn("overflowed the stack", stderr.getvalue())
+      self.assertNotIn("Baseline diff:", stderr.getvalue())
 
   def test_load_bundles_from_directory(self):
     """Tests loading *.metrics.json files in sorted order from a directory."""

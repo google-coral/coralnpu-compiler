@@ -4,12 +4,12 @@ This directory holds the code that measures how CoralNPU runs a workload. The
 compiler (`compiler/`), the runtime (`runtime/`) and the firmware (`crt/`) keep
 only generic hooks, and the code here implements them.
 
-| Directory   | Content                                                           |
-| ----------- | ----------------------------------------------------------------- |
-| `compiler/` | Per-executable metrics bundle (`--coralnpu-dump-metrics-format`). |
-| `runtime/`  | Per-dispatch execution statistics (`--coralnpu_stats_format`).    |
-| `tools/`    | Workload report, which merges the bundles and the statistics.     |
-| `tests/`    | Tests of the metrics.                                             |
+| Directory   | Content                                                                        |
+| ----------- | ------------------------------------------------------------------------------ |
+| `compiler/` | Per-executable metrics bundle (`--coralnpu-dump-metrics-format`).              |
+| `runtime/`  | Per-dispatch execution statistics (`--coralnpu_stats_format`).                 |
+| `tools/`    | Workload report (`report.py`) and presubmit baseline checks (`baseline.py`).   |
+| `tests/`    | Tests of the metrics.                                                          |
 
 The dependencies go one way: the metrics code depends on the hook interfaces
 of the core code, for example `//runtime/driver:run_hooks`, and the core code
@@ -76,6 +76,38 @@ Keep these limits in mind:
 - The `coralnpu-zvt` missed remarks of the compiler
   (`--remarks-filter=coralnpu-zvt`, see the top-level `README.md`) tell why a
   Zvt candidate is not lowered to Zvt.
+
+## Presubmit baseline checks
+
+A `coralnpu_workload_report` target can opt in to zero-tolerance regression
+ratcheting by setting `baseline = "<name>.baseline.json"` (a package-local
+filename storing a compact `coralnpu.baseline.v1` JSON snapshot). During
+`bazel test`, `workload_report.py` checks the merged report against the
+checked-in baseline via `metrics/tools/baseline.py`:
+
+- Regressions in memory footprint, cycle/instruction counts, or Zvt lowering,
+  and structural changes (target config, simulator/dispatch set, `tile_grid`,
+  `zvt.candidate`, or run counts) fail the test (`exit 1`) and write `diff.md`
+  to `test.outputs/`.
+- Pure improvements pass (`exit 0`), write `diff.md`, and print an
+  `Improvements` table plus a refresh command to `stderr`.
+
+To refresh a baseline after an intentional change, run the target's generated
+updater or the package suite:
+
+```shell
+bazel run --config=dev //metrics/tests/report:mlp_f32_update_baseline
+bazel run --config=dev //metrics/tests/report:update_baselines
+```
+
+For offline A/B report diffing or updating CI-only FPGA baselines from a
+downloaded `test.outputs/report.json` artifact, use `//metrics/tools:baseline`:
+
+```shell
+bazel run --config=dev //metrics/tools:baseline -- diff before.json after.json [--check]
+bazel run --config=dev //metrics/tools:baseline -- update report.json \
+  --output metrics/tests/report/<name>.baseline.json
+```
 
 ## Compiler metrics
 

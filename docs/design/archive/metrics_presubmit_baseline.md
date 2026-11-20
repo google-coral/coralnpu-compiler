@@ -147,29 +147,29 @@ a downloaded CI artifact.
 
 ## 3. Implementation & Verification Plan
 
-- [ ] **Step 1 (`metrics/tools/report.py`, `metrics/tools/baseline.py`,
+- [x] **Step 1 (`metrics/tools/report.py`, `metrics/tools/baseline.py`,
   `metrics/tools/BUILD.bazel`)**: Export `format_table` and `dispatch_names`
   from `report.py`; implement `METRIC_RULES`, canonical `extract_baseline`
   (`json.dumps(..., indent=2)`, skipping `None` leaves), `schema`/structure/
   unique-key/non-finite validation, `report.v1` health check (incl. recorded
   `problems`), mode-free `compare_reports`, and `diff`/`update` CLI; expose
   `:baseline_lib` and `:baseline`.
-- [ ] **Step 2 (`metrics/tools/workload_report.py`,
+- [x] **Step 2 (`metrics/tools/workload_report.py`,
   `metrics/tools/BUILD.bazel`)**: Add `":baseline_lib"` to
   `:workload_report_lib` and `:workload_report`; move `"Wrote ..."` to `stdout`,
   add `--simulator-lib`, `--baseline`, and repeatable `--update-hint`; load
   inputs up front (`exit 2`), record non-empty `problems` in `report.json`,
   write `diff.md` on diffs, and print diffs/hints to `stderr`.
-- [ ] **Step 3 (`metrics/tools/defs.bzl`)**: Validate non-empty `simulators`
+- [x] **Step 3 (`metrics/tools/defs.bzl`)**: Validate non-empty `simulators`
   and safe package-local `baseline` paths; switch to `--simulator-lib` and
   `shell.quote`d `--update-hint`; add `baseline` attr, minimal `bazel run`
   `<name>_update_baseline`, and `coralnpu_update_baselines_suite` (macro +
   target-config rules merging full runfiles).
-- [ ] **Step 4 (`metrics/tests/report/BUILD.bazel`,
+- [x] **Step 4 (`metrics/tests/report/BUILD.bazel`,
   `metrics/tests/report/mlp_f32.baseline.json`)**: Bootstrap and check in
   `mlp_f32.baseline.json`, wire `baseline = "mlp_f32.baseline.json"` onto
   `mlp_f32`, and define `//metrics/tests/report:update_baselines`.
-- [ ] **Tests (`metrics/tests/tools/{baseline,report}_test.py`,
+- [x] **Tests (`metrics/tests/tools/{baseline,report}_test.py`,
   `metrics/tests/tools/BUILD.bazel`, `//metrics/tests/tools:baseline_test`,
   `//metrics/tests/report:mlp_f32`)**:
   - *Positive*: Canonical sorting (incl. `None`-leaf omission), dual-schema
@@ -188,7 +188,7 @@ a downloaded CI artifact.
     `load_baseline`, `baseline.v1` in `update`), malformed baseline bodies, or
     duplicate dispatch keys; skipping diff on simulator failure and on exit-0
     stack-overflow health failure.
-- [ ] **Build, Doc & Archive Sync**: Update `metrics/README.md`, verify
+- [x] **Build, Doc & Archive Sync**: Update `metrics/README.md`, verify
   `docs/design/metrics.md` and `docs/design/INDEX.md`, move this doc to
   `docs/design/archive/metrics_presubmit_baseline.md` via `git mv`, and run
   `./scripts/format-code.sh`.
@@ -201,15 +201,15 @@ a downloaded CI artifact.
 
 ## 4. Follow-Up Items (`metrics.md` TODOs / Buganizer `2161972`)
 
-- [ ] **Opt-in strict / staleness-threshold improvement gating** (`metrics.md`
+- [x] **Opt-in strict / staleness-threshold improvement gating** (`metrics.md`
   | `metrics/tools/{baseline.py,defs.bzl}`): Add opt-in strict or threshold
   improvement gating (e.g., `>= 5%` speedup or `zvt.lowered: false -> true`)
   once pinned benchmark suites land.
-- [ ] **Positive cycle tolerance for FPGA runs** (`metrics.md` |
+- [x] **Positive cycle tolerance for FPGA runs** (`metrics.md` |
   `metrics/tools/{baseline.py,defs.bzl}`): Add per-simulator cycle regression
   margins for DDR4 FPGA jitter while keeping `instret.kernel`, `tile_grid`,
   `zvt`, and memory at zero tolerance.
-- [ ] **Suite refresh scaling** (`metrics.md` |
+- [x] **Suite refresh scaling** (`metrics.md` |
   `metrics/tools/{defs.bzl,workload_report.py}`): Add concurrent execution
   across updaters and optional hash-verified `--from-testlogs` harvesting once
   larger Verilator and AOT benchmark suites land.
