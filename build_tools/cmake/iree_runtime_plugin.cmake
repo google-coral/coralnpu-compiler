@@ -25,3 +25,9 @@ endif()
 add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../runtime coralnpu_runtime)
 add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../metrics/runtime
                  coralnpu_metrics_runtime)
+if(IREE_BUILD_TESTS)
+  # Do not use EXCLUDE_FROM_ALL: CI's cmake_test stage builds the default `all`
+  # target (not `iree-test-deps`) before running `ctest -L "ci"`.
+  add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../metrics/tests/runtime
+                   coralnpu_metrics_runtime_tests)
+endif()

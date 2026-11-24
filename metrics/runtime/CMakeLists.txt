@@ -99,6 +99,40 @@ iree_cc_library(
   PUBLIC
 )
 
+# Formats per-dispatch statistics as single-line coralnpu.stats.v1 JSON records.
+iree_cc_library(
+  NAME
+    stats_json
+  HDRS
+    "stats_json.h"
+  SRCS
+    "stats_json.c"
+  INCLUDES
+    "${CMAKE_SOURCE_DIR}"
+  DEPS
+    ::dispatch_stats
+    coralnpu_runtime::driver::dispatch_observer
+    iree::base
+  PUBLIC
+)
+
+# Aggregates per-export statistics and formats an aligned summary table.
+iree_cc_library(
+  NAME
+    stats_pretty
+  HDRS
+    "stats_pretty.h"
+  SRCS
+    "stats_pretty.c"
+  INCLUDES
+    "${CMAKE_SOURCE_DIR}"
+  DEPS
+    ::dispatch_stats
+    coralnpu_runtime::driver::dispatch_observer
+    iree::base
+  PUBLIC
+)
+
 # Writes the statistics as JSON Lines or as a summary table
 # (--coralnpu_stats_format).
 iree_cc_library(
@@ -114,6 +148,8 @@ iree_cc_library(
     ::dispatch_stats
     ::firmware_memory
     ::stats_collector
+    ::stats_json
+    ::stats_pretty
     coralnpu_runtime::driver::dispatch_observer
     iree::base
     iree::base::threading

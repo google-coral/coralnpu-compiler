@@ -136,8 +136,9 @@ The HAL device passes every dispatch to its dispatch observer
 (`metrics/runtime/stats_writer.h`) is that observer: for each dispatch, it
 creates a collector (`metrics/runtime/stats_collector.h`) whose run hooks
 (`runtime/driver/coralnpu_run_hooks.h`) the execution backend calls around the
-run of the dispatch. The writer then writes the statistics that the collector
-collected:
+run of the dispatch. The writer then delegates JSON Lines formatting
+(`metrics/runtime/stats_json.h`) or per-export aggregation and summary table
+formatting (`metrics/runtime/stats_pretty.h`) to write the collected statistics:
 
 - the cycles of the run, and the cycles and retired instructions of the kernel,
   which the firmware measures and reports in its dispatch request

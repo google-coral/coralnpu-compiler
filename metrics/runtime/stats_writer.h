@@ -24,23 +24,6 @@
 extern "C" {
 #endif  // __cplusplus
 
-// Schema identifier written in every JSON stats record. A record is one line
-// with the keys below, which hold the fields of
-// iree_hal_coralnpu_dispatch_stats_t (see dispatch_stats.h); a key is left out
-// when its field is not valid. Adding keys keeps the schema version; renaming
-// or removing keys bumps it.
-//   schema         IREE_HAL_CORALNPU_STATS_SCHEMA
-//   dispatch       {executable, name, ordinal}: the export that ran
-//   backend        {simulator}: mpact, spike, verilator or fpga
-//   status         {code}: the IREE status code, "OK" on success
-//   cycles         {total, kernel}: cycles_total and cycles_kernel
-//   instret        {kernel}: instret_kernel
-//   memory         {itcm, dtcm, heap, stack}: memory; each region is
-//                  {start, size, used}, except for the stack, which is
-//                  {start, size, peak, overflow}: peak and overflow need the
-//                  stack collector (iree_hal_coralnpu_stats_collect_parse).
-#define IREE_HAL_CORALNPU_STATS_SCHEMA "coralnpu.stats.v1"
-
 // Output format of per-dispatch execution statistics.
 typedef enum iree_hal_coralnpu_stats_format_e {
   // No statistics are collected.
@@ -48,8 +31,8 @@ typedef enum iree_hal_coralnpu_stats_format_e {
   // A human-readable table summarizing each exported function, written when
   // the device is destroyed.
   IREE_HAL_CORALNPU_STATS_FORMAT_PRETTY,
-  // One JSON object per dispatch (schema IREE_HAL_CORALNPU_STATS_SCHEMA), one
-  // object per line, written as each dispatch completes.
+  // One coralnpu.stats.v1 JSON object per dispatch, one object per line,
+  // written as each dispatch completes.
   IREE_HAL_CORALNPU_STATS_FORMAT_JSON,
 } iree_hal_coralnpu_stats_format_t;
 

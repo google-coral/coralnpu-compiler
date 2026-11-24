@@ -63,8 +63,8 @@ and simulator backends (`runtime/sim/`) across two narrow C boundaries:
 |  [coralnpu_device.c]             |  [B1] |  [stats_writer.c]                |
 |   1. begin_dispatch(&info) ------+===:==>|   - caches ELF memory layout     |
 |   2. exec_backend.dispatch()     |   :   |   - creates dispatch collector   |
-|   7. end_dispatch(status) -------+===:==>|   - writes JSON / pretty stats   |
-+-----------------+----------------+   :   |                 |                |
+|   7. end_dispatch(status) -------+===:==>|   - delegates to stats_json      |
++-----------------+----------------+   :   |     and stats_pretty             |
                   | 2. dispatch        :   |                 | (per dispatch) |
                   v                    :   |                 v                |
 +----------------------------------+   :   |  [stats_collector.c]             |
@@ -144,15 +144,60 @@ and simulator backends (`runtime/sim/`) across two narrow C boundaries:
   region to the first modified word to compute the peak stack usage. It sets
   `overflow` to `true` if any guard word was overwritten, or if no guard
   existed and the bottom word of the stack was overwritten.
-- **Output Schemas & Verification (`stats_writer.{c,h}`,
-  `metrics/tests/runtime/`)**:
-  `stats_writer.c` emits `coralnpu.stats.v1` JSON (`cycles.{total,kernel}`,
-  `instret.kernel`, `memory.{itcm,dtcm,heap,stack}`) or `pretty` summary tables.
-  In `pretty` tables, `itcm(max)`, `data(max)`, `heap(max)`, and `stack(max)`
-  report `max(itcm.used)`, `max(dtcm.used)`, `max(heap.used)`, and
-  `max(stack.peak)` (with `"!"` appended on overflow). Behavior is verified by
-  `//metrics/tests/runtime:stats_test`, `//metrics/tests/runtime:memory_test`,
-  and `//metrics/tests/runtime:stack_peak_test`.
+
+### 1.4 Statistics Writer Modules, Formatting & Verification (`metrics/runtime/`)
+
+The dispatch statistics writer is split into a thin thread-safe coordinator and
+two single-threaded, `<stdio.h>`-free formatting modules:
+
+- **Observer Coordinator (`stats_writer.{h,c}`)**: Implements
+  `iree_hal_coralnpu_dispatch_observer_t`, option parsing
+  (`iree_hal_coralnpu_stats_format_parse`,
+  `iree_hal_coralnpu_stats_collect_parse`), output stream management (`""` ->
+  `stderr`, `"-"` -> `stdout`, else `fopen(..., "a")`), the per-device
+  `iree_slim_mutex_t`, and the per-image ELF layout cache. In JSON mode, it
+  holds a reusable `iree_string_builder_t` under `stats->mutex`, checks the
+  formatting status before writing, and emits each formatted line with a single
+  `fwrite` and `fflush` (returning I/O errors to the device's observer warning
+  path). On `destroy` in `pretty` mode, it formats the summary into a temporary
+  `iree_string_builder_t` and writes it once, logging a `stderr` warning via
+  `iree_status_fprint` before `iree_status_ignore` if formatting or writing
+  fails.
+- **JSON Lines Formatting (`stats_json.{h,c}`)**: Owns
+  `IREE_HAL_CORALNPU_STATS_SCHEMA` (`"coralnpu.stats.v1"`) and appends one
+  single-line JSON record (`cycles.{total,kernel}`, `instret.kernel`,
+  `memory.{itcm,dtcm,heap,stack}`) into a caller-provided
+  `iree_string_builder_t`, omitting unset optional objects and keys, escaping
+  `"`, `\`, and bytes `< 0x20` as `\u%04x`, and fast-pathing empty
+  `iree_string_view_t` values before pointer arithmetic or `memcpy` to remain
+  UBSan-clean.
+- **Pretty Summary Aggregation & Table Formatting (`stats_pretty.{h,c}`)**:
+  `iree_hal_coralnpu_stats_pretty_t` keeps `iree_hal_coralnpu_stats_entry_t`
+  opaque (since JSON mode streams directly without aggregating) and groups
+  dispatches by `(executable_name, export_name, export_ordinal)` in first-seen
+  order using zero-initializable monoidal accumulators and one internal merge
+  helper shared between per-dispatch recording and the `(total)` row.
+  `iree_hal_coralnpu_stats_pretty_format` guards empty string views and renders
+  a space-aligned table (or `"  (no dispatches)\n"` when empty) from a shared
+  column-width table. All four `cycles(*)` columns, `kcycles(total)`, and
+  `kinstret(total)` render iff every constituent dispatch reported the counter
+  (`count == dispatch_count`), leaving `cycles(avg/min/max)` blank on `(total)`;
+  `itcm(max)`, `data(max)`, `heap(max)`, and `stack(max)` render whenever
+  `count > 0`, appending `"!"` to `stack(max)` on overflow within the fixed
+  column width, and missing values render as `"-"`.
+- **Verification (`metrics/tests/runtime/`)**: Pure host C unit tests
+  (`stack_peak_test`, `stats_json_test`, `stats_pretty_test`, and
+  `stats_writer_test`) run in both Bazel (`cc_test` with `linkstatic = True` and
+  `tags = ["ci"]`) and CMake (`metrics/tests/runtime/CMakeLists.txt`, entered
+  from `build_tools/cmake/iree_runtime_plugin.cmake` when `IREE_BUILD_TESTS` is
+  enabled—without `EXCLUDE_FROM_ALL`, so tests build under both default `all`
+  and `GROUP iree-test-deps`—with `LABELS "ci"` so tests inherit
+  `third_party/iree`'s sanitizer and C11 toolchain flags while keeping
+  `metrics/tests/runtime/<test>` CTest names). The first three tests run
+  strictly in memory; `stats_writer_test` tests `fopen(..., "a")` emission via a
+  self-cleaned `mkstemp` file in a verified `TEST_TMPDIR` or `/tmp`. End-to-end
+  Python MPACT integration tests (`stats_test`, `memory_test`) remain
+  Bazel-only.
 
 ---
 

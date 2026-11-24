@@ -89,6 +89,49 @@ cc_test(
     ],
 )
 
+cc_test(
+    name = "stats_json_test",
+    srcs = ["stats_json_test.c"],
+    # --config=release hides the symbols of the shared libraries.
+    linkstatic = True,
+    tags = ["ci"],
+    deps = [
+        "//metrics/runtime:dispatch_stats",
+        "//metrics/runtime:stats_json",
+        "//runtime/driver:dispatch_observer",
+        "@iree_core//runtime/src/iree/base",
+    ],
+)
+
+cc_test(
+    name = "stats_pretty_test",
+    srcs = ["stats_pretty_test.c"],
+    # --config=release hides the symbols of the shared libraries.
+    linkstatic = True,
+    tags = ["ci"],
+    deps = [
+        "//metrics/runtime:dispatch_stats",
+        "//metrics/runtime:stats_pretty",
+        "//runtime/driver:dispatch_observer",
+        "@iree_core//runtime/src/iree/base",
+    ],
+)
+
+cc_test(
+    name = "stats_writer_test",
+    srcs = ["stats_writer_test.c"],
+    # --config=release hides the symbols of the shared libraries.
+    linkstatic = True,
+    tags = ["ci"],
+    deps = [
+        "//metrics/runtime:dispatch_stats",
+        "//metrics/runtime:stats_writer",
+        "//runtime/driver:dispatch_observer",
+        "//runtime/driver:run_hooks",
+        "@iree_core//runtime/src/iree/base",
+    ],
+)
+
 test_suite(
     name = "ci",
     tags = ["ci"],

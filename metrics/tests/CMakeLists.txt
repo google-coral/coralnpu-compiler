@@ -15,6 +15,8 @@
 
 get_filename_component(IREE_PACKAGE_ROOT_DIR "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
 
-# The runtime tests (runtime/) are Bazel only, like the other Python tests of
-# the runtime.
+# Host C runtime unit tests (runtime/CMakeLists.txt) are entered from
+# build_tools/cmake/iree_runtime_plugin.cmake so they inherit third_party/iree's
+# runtime toolchain and sanitizer flags; Python runtime, report, and tool tests
+# remain Bazel-only.
 add_subdirectory(compiler)
