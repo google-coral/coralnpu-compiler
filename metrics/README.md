@@ -34,6 +34,11 @@ per dispatch and for the whole workload:
   its Zvt grid (bundle).
 - **Static Zvt rate:** the Zvt candidates that the compiler lowered to Zvt
   (bundle).
+- **Instruction mix & memory traffic:** with
+  `--coralnpu_stats_collect=inst,mem` on tracing-capable simulators (MPACT),
+  whole-dispatch retired Zvt/RVV/scalar instruction counts and core data byte
+  traffic across ITCM, DTCM, DDR, and `other` (excluding instruction fetches and
+  DMA transfers).
 
 The `coralnpu_workload_report` Bazel macro (`metrics/tools/defs.bzl`)
 compiles a workload with its bundles, runs it on MPACT with the statistics,
@@ -52,7 +57,7 @@ iree-compile --iree-hal-target-device=coralnpu \
   model.mlir -o model.vmfb > model.metrics.json
 iree-run-module --module=model.vmfb --device=coralnpu --simulator=mpact \
   --coralnpu_stats_format=json --coralnpu_stats_file=stats.jsonl \
-  --coralnpu_stats_collect=stack --input=...
+  --coralnpu_stats_collect=stack,inst,mem --input=...
 python3 metrics/tools/report.py --compiler-metrics model.metrics.json \
   --runtime-stats stats.jsonl
 ```
@@ -85,10 +90,12 @@ filename storing a compact `coralnpu.baseline.v1` JSON snapshot). During
 `bazel test`, `workload_report.py` checks the merged report against the
 checked-in baseline via `metrics/tools/baseline.py`:
 
-- Regressions in memory footprint, cycle/instruction counts, or Zvt lowering,
-  and structural changes (target config, simulator/dispatch set, `tile_grid`,
-  `zvt.candidate`, or run counts) fail the test (`exit 1`) and write `diff.md`
-  to `test.outputs/`.
+- Regressions in memory footprint, cycle/instruction counts, DDR read/write
+  bytes (`mem_traffic.ddr`), or Zvt lowering, and structural changes (target
+  config, simulator/dispatch set, `tile_grid`, `zvt.candidate`, or run counts)
+  fail the test (`exit 1`) and write `diff.md` to `test.outputs/` (instruction
+  mix and ITCM/DTCM/`other` traffic are intentionally unratcheted so
+  vectorization, Zvt lowering, and DTCM promotion do not fail presubmit).
 - Pure improvements pass (`exit 0`), write `diff.md`, and print an
   `Improvements` table plus a refresh command to `stderr`.
 

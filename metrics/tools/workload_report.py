@@ -16,8 +16,8 @@
 For one workload, a module compiled for CoralNPU together with its compiler
 metrics bundles (iree-compile --coralnpu-dump-metrics-format=json), this
 tool runs a function with iree-run-module on each simulator, with the runtime
-stats (--coralnpu_stats_format=json and --coralnpu_stats_collect=stack), and
-merges the bundles and the stats with report.py.
+stats (--coralnpu_stats_format=json and --coralnpu_stats_collect=stack,inst,mem),
+and merges the bundles and the stats with report.py.
 
 The iree-run-module flags (--flag, e.g. --device=coralnpu) and the inputs
 (--input, iree-run-module --input values) are passed through; the tool adds
@@ -54,7 +54,7 @@ from metrics.tools import baseline
 from metrics.tools import report
 
 # The opt-in collectors of the runtime stats.
-_STATS_COLLECT = "stack"
+_STATS_COLLECT = "stack,inst,mem"
 
 
 def _build_simulator_env(simulator_libs):

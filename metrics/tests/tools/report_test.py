@@ -302,6 +302,8 @@ class ReportTest(unittest.TestCase):
     for section in ("## Dispatches", "## Tile grid"):
       self.assertIn(section, text)
     self.assertNotIn("## Executables", text)
+    self.assertNotIn("## Instruction mix", text)
+    self.assertNotIn("## Memory traffic", text)
     lines = text.splitlines()
 
     def row(*prefix):
@@ -338,6 +340,360 @@ class ReportTest(unittest.TestCase):
         ], []))
     self.assertIn("exe0::d", colliding)
     self.assertIn("exe1::d", colliding)
+
+  def test_telemetry_aggregation_and_grouped_tables(self):
+    """Tests atomic telemetry sums, grouped banners, and simulator filtering."""
+    full_mix_a = {
+        "zvt": {
+            "mac": 10,
+            "move": 4,
+            "config": 2
+        },
+        "rvv": {
+            "compute": 12,
+            "load": 16,
+            "store": 4,
+            "config": 2
+        },
+        "scalar": {
+            "compute": 20,
+            "load": 8,
+            "store": 4,
+            "other": 18
+        },
+    }
+    full_mix_b = {
+        "zvt": {
+            "mac": 22,
+            "move": 12,
+            "config": 2
+        },
+        "rvv": {
+            "compute": 36,
+            "load": 48,
+            "store": 12,
+            "config": 6
+        },
+        "scalar": {
+            "compute": 80,
+            "load": 44,
+            "store": 24,
+            "other": 34
+        },
+    }
+    zero_traffic = {
+        "itcm": {
+            "read_bytes": 0,
+            "write_bytes": 0
+        },
+        "dtcm": {
+            "read_bytes": 0,
+            "write_bytes": 0
+        },
+        "ddr": {
+            "read_bytes": 0,
+            "write_bytes": 0
+        },
+        "other": {
+            "read_bytes": 0,
+            "write_bytes": 0
+        },
+    }
+    partial_mix = copy.deepcopy(full_mix_a)
+    del partial_mix["scalar"]["other"]
+
+    bundles = [
+        make_bundle("exe", [
+            ("matmul", True, True),
+            ("partial_op", False, False),
+            ("unrun_op", False, False),
+        ])
+    ]
+    records = [
+        # Two complete runs on mpact sum atomically; zero traffic tests banner
+        # width-floor expansion ("- itcm -", "- dtcm -", "- ddr -", "- other -").
+        make_record("exe",
+                    "matmul",
+                    simulator="mpact",
+                    cycles={
+                        "total": 100,
+                        "kernel": 80
+                    },
+                    inst_mix=full_mix_a,
+                    mem_traffic=zero_traffic),
+        make_record("exe",
+                    "matmul",
+                    simulator="mpact",
+                    cycles={
+                        "total": 320,
+                        "kernel": 230
+                    },
+                    inst_mix=full_mix_b,
+                    mem_traffic=zero_traffic),
+        # Partial telemetry on mpact (missing one inst_mix leaf + missing
+        # mem_traffic) must omit both objects for this dispatch and summary,
+        # and render "n/a" in the mpact telemetry table rows.
+        make_record("exe",
+                    "partial_op",
+                    simulator="mpact",
+                    cycles={
+                        "total": 50,
+                        "kernel": 30
+                    },
+                    inst_mix=partial_mix),
+        # Spike, Verilator, and FPGA omit telemetry tables when they emit no
+        # inst_mix/mem_traffic.
+        make_record("exe",
+                    "matmul",
+                    simulator="spike",
+                    cycles={
+                        "total": 420,
+                        "kernel": 310
+                    }),
+        make_record("exe",
+                    "matmul",
+                    simulator="verilator",
+                    cycles={
+                        "total": 900,
+                        "kernel": 700
+                    }),
+        make_record("exe", "matmul", simulator="fpga", cycles={"kernel": 700}),
+    ]
+    merged = report.build_report(bundles, records)
+
+    # Dispatch 0 on mpact has exact atomic sums (no *_per_run).
+    mpact_d0 = merged["dispatches"][0]["runs"]["mpact"]
+    self.assertEqual(mpact_d0["inst_mix"]["zvt"], {
+        "mac": 32,
+        "move": 16,
+        "config": 4
+    })
+    self.assertEqual(mpact_d0["mem_traffic"], zero_traffic)
+    self.assertNotIn("inst_mix_per_run", mpact_d0)
+    self.assertNotIn("mem_traffic_per_run", mpact_d0)
+
+    # Dispatch 1 on mpact had incomplete inst_mix & no mem_traffic -> both
+    # omitted on dispatch and on simulator summary.
+    mpact_d1 = merged["dispatches"][1]["runs"]["mpact"]
+    self.assertNotIn("inst_mix", mpact_d1)
+    self.assertNotIn("mem_traffic", mpact_d1)
+    self.assertNotIn("inst_mix", merged["summary"]["simulators"]["mpact"])
+    self.assertNotIn("mem_traffic", merged["summary"]["simulators"]["mpact"])
+
+    # When every dispatch that ran on a simulator has complete telemetry,
+    # summary.simulators.<sim> sums both objects atomically.
+    complete = report.build_report(
+        [make_bundle("exe", [("matmul", True, True)])],
+        records[:2],
+    )
+    self.assertEqual(
+        complete["summary"]["simulators"]["mpact"]["inst_mix"]["zvt"],
+        {
+            "mac": 32,
+            "move": 16,
+            "config": 4
+        },
+    )
+    self.assertEqual(
+        complete["summary"]["simulators"]["mpact"]["mem_traffic"],
+        zero_traffic,
+    )
+
+    text = report.format_pretty(merged)
+    self.assertIn(
+        "- mpact: 3 dispatch runs, 0 failed, 470 cycles, 340 in the kernels\n",
+        text)
+    self.assertIn(
+        "- spike: 1 dispatch runs, 0 failed, 420 cycles, 310 in the kernels\n",
+        text)
+    self.assertIn(
+        "- verilator: 1 dispatch runs, 0 failed, 900 cycles, 700 in the "
+        "kernels\n", text)
+    self.assertIn(
+        "- fpga: 1 dispatch runs, 0 failed, n/a cycles, 700 in the kernels\n",
+        text)
+
+    # Grouped tables render with width-floor banners, filter out non-tracing
+    # backends and unrun dispatches, and show "n/a" on incomplete rows.
+    inst_section = text.split("## Instruction mix\n")[1].split(
+        "## Memory traffic\n")[0]
+    mem_section = text.split("## Memory traffic\n")[1]
+    inst_code = inst_section.split("```\n")[1].split("\n```")[0].splitlines()
+    mem_code = mem_section.split("```\n")[1].split("\n```")[0].splitlines()
+    self.assertEqual(
+        inst_code,
+        [
+            "                              ---- zvt -----  ------ rvv -------  "
+            "----- scalar -----",
+            "dispatch    simulator  total  mac  move  cfg  cmp  ld   st   cfg  "
+            "cmp  ld   st   oth",
+            "matmul      mpact      420    32   16    4    48   64   16   8    "
+            "100  52   28   52",
+            "partial_op  mpact      n/a    n/a  n/a   n/a  n/a  n/a  n/a  n/a  "
+            "n/a  n/a  n/a  n/a",
+        ],
+    )
+    self.assertEqual(
+        mem_code,
+        [
+            "                       - itcm -  - dtcm -  - ddr --  - other -",
+            "dispatch    simulator  rd   wr   rd   wr   rd   wr   rd   wr",
+            "matmul      mpact      0    0    0    0    0    0    0    0",
+            "partial_op  mpact      n/a  n/a  n/a  n/a  n/a  n/a  n/a  n/a",
+        ],
+    )
+
+    # Pure zero-traffic table (widths start at 2 for "rd"/"wr") expands every
+    # narrow group to its len(label)+4 banner width floor with no overhang.
+    complete_text = report.format_pretty(complete)
+    complete_mem_code = (complete_text.split("## Memory traffic\n")[1].split(
+        "```\n")[1].split("\n```")[0].splitlines())
+    self.assertEqual(
+        complete_mem_code,
+        [
+            "                     - itcm -  - dtcm -  - ddr -  - other -",
+            "dispatch  simulator  rd   wr   rd   wr   rd  wr   rd   wr",
+            "matmul    mpact      0    0    0    0    0   0    0    0",
+        ],
+    )
+
+    # Multi-dispatch fixture with distinct non-zero mem_traffic across all 8
+    # counters verifies per-region/per-direction separation, cross-dispatch
+    # summary summation, and rendered column placement.
+    traffic_d0 = {
+        "itcm": {
+            "read_bytes": 11,
+            "write_bytes": 22
+        },
+        "dtcm": {
+            "read_bytes": 33,
+            "write_bytes": 44
+        },
+        "ddr": {
+            "read_bytes": 55,
+            "write_bytes": 66
+        },
+        "other": {
+            "read_bytes": 77,
+            "write_bytes": 88
+        },
+    }
+    traffic_d1 = {
+        "itcm": {
+            "read_bytes": 100,
+            "write_bytes": 200
+        },
+        "dtcm": {
+            "read_bytes": 300,
+            "write_bytes": 400
+        },
+        "ddr": {
+            "read_bytes": 500,
+            "write_bytes": 600
+        },
+        "other": {
+            "read_bytes": 700,
+            "write_bytes": 800
+        },
+    }
+    multi_nonzero = report.build_report(
+        [make_bundle("exe", [("op0", True, True), ("op1", False, False)])],
+        [
+            make_record("exe", "op0", simulator="mpact",
+                        mem_traffic=traffic_d0),
+            make_record("exe", "op1", simulator="mpact",
+                        mem_traffic=traffic_d1),
+        ],
+    )
+    self.assertEqual(
+        multi_nonzero["summary"]["simulators"]["mpact"]["mem_traffic"],
+        {
+            "itcm": {
+                "read_bytes": 111,
+                "write_bytes": 222
+            },
+            "dtcm": {
+                "read_bytes": 333,
+                "write_bytes": 444
+            },
+            "ddr": {
+                "read_bytes": 555,
+                "write_bytes": 666
+            },
+            "other": {
+                "read_bytes": 777,
+                "write_bytes": 888
+            },
+        },
+    )
+    multi_mem_code = (
+        report.format_pretty(multi_nonzero).split("## Memory traffic\n")
+        [1].split("```\n")[1].split("\n```")[0].splitlines())
+    self.assertEqual(
+        multi_mem_code,
+        [
+            "                     - itcm -  - dtcm -  - ddr --  - other -",
+            "dispatch  simulator  rd   wr   rd   wr   rd   wr   rd   wr",
+            "op0       mpact      11   22   33   44   55   66   77   88",
+            "op1       mpact      100  200  300  400  500  600  700  800",
+        ],
+    )
+
+    # Single-table conditional omission: each telemetry table renders only when
+    # its own object is present on at least one dispatch.
+    single_bundle = [make_bundle("exe", [("matmul", True, True)])]
+    inst_only_text = report.format_pretty(
+        report.build_report(
+            single_bundle,
+            [
+                make_record(
+                    "exe", "matmul", simulator="mpact", inst_mix=full_mix_a)
+            ],
+        ))
+    self.assertIn("## Instruction mix", inst_only_text)
+    self.assertNotIn("## Memory traffic", inst_only_text)
+    mem_only_text = report.format_pretty(
+        report.build_report(
+            single_bundle,
+            [
+                make_record("exe",
+                            "matmul",
+                            simulator="mpact",
+                            mem_traffic=zero_traffic)
+            ],
+        ))
+    self.assertNotIn("## Instruction mix", mem_only_text)
+    self.assertIn("## Memory traffic", mem_only_text)
+
+    # Mixed runs on the same dispatch (one complete, one missing telemetry) and
+    # boolean leaves (bool is an int subclass in Python) omit telemetry cleanly.
+    mixed_same_dispatch = report.build_report(
+        single_bundle,
+        [
+            make_record("exe",
+                        "matmul",
+                        simulator="mpact",
+                        inst_mix=full_mix_a,
+                        mem_traffic=zero_traffic),
+            make_record("exe", "matmul", simulator="mpact"),
+        ],
+    )
+    mixed_run = mixed_same_dispatch["dispatches"][0]["runs"]["mpact"]
+    self.assertNotIn("inst_mix", mixed_run)
+    self.assertNotIn("mem_traffic", mixed_run)
+
+    bool_leaf_mix = copy.deepcopy(full_mix_a)
+    bool_leaf_mix["zvt"]["mac"] = True
+    missing_group_mix = copy.deepcopy(full_mix_a)
+    del missing_group_mix["scalar"]
+    none_group_mix = copy.deepcopy(full_mix_a)
+    none_group_mix["zvt"] = None
+    for bad_mix in (bool_leaf_mix, missing_group_mix, none_group_mix):
+      bad_report = report.build_report(
+          single_bundle,
+          [make_record("exe", "matmul", simulator="mpact", inst_mix=bad_mix)],
+      )
+      self.assertNotIn("inst_mix", bad_report["dispatches"][0]["runs"]["mpact"])
 
   def test_main(self):
     """Tests CLI loading of concatenated bundles and JSON Lines stats."""
@@ -377,8 +733,12 @@ class ReportTest(unittest.TestCase):
       bundles_path = os.path.join(tmp, "bundles.json")
       with open(bundles_path, "w") as f:
         json.dump(make_bundle("a", [("d", True, True)]), f)
-      runner_path = _write_fake_runner(os.path.join(tmp, "fake_run_module.sh"),
-                                       make_record("a", "d"))
+      args_path = os.path.join(tmp, "runner_args.txt")
+      runner_path = _write_fake_runner(
+          os.path.join(tmp, "fake_run_module.sh"),
+          make_record("a", "d"),
+          extra_lines=(f"printf '%s\\n' \"$@\" > '{args_path}'",),
+      )
       # Unreadable bundle returns 2.
       self.assertEqual(
           workload_report.main([
@@ -399,6 +759,9 @@ class ReportTest(unittest.TestCase):
               f"--compiler-metrics={bundles_path}",
               f"--output-dir={tmp}",
           ]), 0)
+      with open(args_path) as f:
+        runner_args = f.read().splitlines()
+      self.assertIn("--coralnpu_stats_collect=stack,inst,mem", runner_args)
       # A failed simulator run returns 1 while still writing report.md and
       # report.json.
       os.remove(os.path.join(tmp, "report.md"))

@@ -26,7 +26,9 @@ dispatch name), and reports, per dispatch and for the whole workload:
   - the ITCM and DTCM use of the firmware, the heap and the stack peak;
   - the tile grid of the root op;
   - the static Zvt lowering rate: the Zvt candidates that the compiler lowered
-    to Zvt.
+    to Zvt;
+  - optional whole-dispatch dynamic instruction mix and core data memory
+    traffic from tracing-capable simulators.
 Prints the report as markdown (--format=pretty) or as one JSON document
 (--format=json, schema "coralnpu.report.v1"). Values that were not reported
 are left out of the JSON and shown as n/a.
@@ -46,17 +48,21 @@ The JSON document has these keys:
                executables; zvt is {candidates, lowered_candidates, rate}, the
                static Zvt lowering rate over the dispatches of the bundles;
                simulators is {<simulator>: {runs, failures, cycles, instret,
-               memory}}, over the runs of all the dispatches
+               inst_mix, mem_traffic, memory}}, over the runs of all the
+               dispatches
 A run aggregates the stats records of one dispatch on one simulator:
   runs, failures   the number of records, and of the failed ones
   cycles           {total, kernel}: sums over the runs
   instret          {kernel}: sum over the runs
   cycles_per_run   {total, kernel}: means over the successful runs
   instret_per_run  {kernel}: the mean over the successful runs
+  inst_mix         {zvt, rvv, scalar}: whole-dispatch retired instruction sums
+  mem_traffic      {itcm, dtcm, ddr, other}: whole-dispatch core data byte sums
   memory           {heap_used, stack_peak, stack_overflow}: maxima over the
                    runs
 A sum or per-run mean is left out unless all the runs that it covers reported
-the value.
+the value (inst_mix and mem_traffic require atomic completeness across all 11
+instruction buckets and all 8 region byte leaves).
 Adding keys keeps the schema version; renaming or removing keys bumps it.
 
 Usage:
@@ -72,6 +78,23 @@ import sys
 SCHEMA = "coralnpu.report.v1"
 _BUNDLE_SCHEMA = "coralnpu.metrics.v1"
 _STATS_SCHEMA = "coralnpu.stats.v1"
+
+# Canonical two-level leaf schemas for atomic simulator telemetry aggregation.
+_INST_MIX_SCHEMA = (
+    ("zvt", ("mac", "move", "config")),
+    ("rvv", ("compute", "load", "store", "config")),
+    ("scalar", ("compute", "load", "store", "other")),
+)
+_MEM_TRAFFIC_SCHEMA = (
+    ("itcm", ("read_bytes", "write_bytes")),
+    ("dtcm", ("read_bytes", "write_bytes")),
+    ("ddr", ("read_bytes", "write_bytes")),
+    ("other", ("read_bytes", "write_bytes")),
+)
+_TELEMETRY_SCHEMAS = (
+    ("inst_mix", _INST_MIX_SCHEMA),
+    ("mem_traffic", _MEM_TRAFFIC_SCHEMA),
+)
 
 
 def load_bundles(paths):
@@ -127,6 +150,33 @@ def read_stats(paths):
   return records
 
 
+def _is_complete_nested(obj, schema):
+  """Returns True when |obj| has every group and integer leaf in |schema|."""
+  if not isinstance(obj, dict):
+    return False
+  for group, leaves in schema:
+    sub = obj.get(group)
+    if not isinstance(sub, dict):
+      return False
+    for leaf in leaves:
+      value = sub.get(leaf)
+      if not isinstance(value, int) or isinstance(value, bool):
+        return False
+  return True
+
+
+def _sum_complete_nested(items, key, schema):
+  """Sums |item[key]| across |items| iff every item matches |schema| atomically."""
+  if not items or not all(
+      _is_complete_nested(item.get(key), schema) for item in items):
+    return None
+  return {
+      group: {
+          leaf: sum(item[key][group][leaf] for item in items) for leaf in leaves
+      } for group, leaves in schema
+  }
+
+
 def _merge_memory(memory, record_memory):
   """Folds the `memory` object of a stats record into the maxima |memory|."""
   stack = record_memory.get("stack", {})
@@ -170,6 +220,10 @@ def _merge_runs(records):
     # Failed runs may lack the kernel counters: then there is no sum.
     if counts[(key, field)] == len(records):
       run.setdefault(key, {})[field] = total
+  for key, schema in _TELEMETRY_SCHEMAS:
+    merged = _sum_complete_nested(records, key, schema)
+    if merged is not None:
+      run[key] = merged
   if memory:
     run["memory"] = memory
   return run
@@ -219,6 +273,10 @@ def _simulator_summary(dispatches, simulator):
       if runs and all(field in run.get(key, {}) for run in runs):
         summary.setdefault(key,
                            {})[field] = sum(run[key][field] for run in runs)
+  for key, schema in _TELEMETRY_SCHEMAS:
+    merged = _sum_complete_nested(runs, key, schema)
+    if merged is not None:
+      summary[key] = merged
   memory = {}
   for run in runs:
     for key, value in run.get("memory", {}).items():
@@ -352,13 +410,47 @@ def _percent(rate):
   return "n/a" if rate is None else f"{rate * 100:.1f}%"
 
 
-def format_table(header, rows):
-  """Returns a space-aligned text table in a fenced code block."""
+def format_table(header, rows, groups=None):
+  """Returns a space-aligned text table in a fenced code block.
+
+  When |groups| is given as a sequence of `(label, lo, hi)` inclusive column
+  index ranges, prepends a centered `- <label> -` banner row and expands child
+  column widths whenever a group span is narrower than `len(label) + 4` across
+  `"  "` column gaps so banners never overhang.
+  """
+  gap = 2
   cells = [header] + [[_fmt(cell) for cell in row] for row in rows]
   widths = [max(len(row[i]) for row in cells) for i in range(len(header))]
-  lines = [
-      "  ".join(cell.ljust(width)
-                for cell, width in zip(row, widths)).rstrip()
+  lines = []
+  if groups:
+    for label, lo, hi in groups:
+      count = hi - lo + 1
+      span = sum(widths[lo:hi + 1]) + (count - 1) * gap
+      min_span = len(label) + 4
+      if span < min_span:
+        deficit = min_span - span
+        base, rem = divmod(deficit, count)
+        for i in range(lo, hi + 1):
+          widths[i] += base + (1 if i > hi - rem else 0)
+    starts = []
+    pos = 0
+    for width in widths:
+      starts.append(pos)
+      pos += width + gap
+    banner_row = [" "] * (pos - gap)
+    for label, lo, hi in groups:
+      start = starts[lo]
+      end = starts[hi] + widths[hi]
+      dashes = (end - start) - len(label) - 2
+      left = dashes // 2
+      right = dashes - left
+      banner = "-" * left + " " + label + " " + "-" * right
+      banner_row[start:end] = list(banner)
+    lines.append("".join(banner_row).rstrip())
+  sep = " " * gap
+  lines += [
+      sep.join(cell.ljust(width)
+               for cell, width in zip(row, widths)).rstrip()
       for row in cells
   ]
   return "```\n" + "\n".join(lines) + "\n```\n"
@@ -413,9 +505,8 @@ def dispatch_names(dispatches):
   }
 
 
-def _dispatch_rows(report):
+def _dispatch_rows(report, names):
   """Returns the rows of the dispatch table: one per dispatch and simulator."""
-  names = dispatch_names(report["dispatches"])
   rows = []
   for dispatch in report["dispatches"]:
     name = names[(dispatch["executable"], dispatch["name"])]
@@ -445,9 +536,8 @@ def _dispatch_rows(report):
   return rows
 
 
-def _tile_grid_rows(report):
+def _tile_grid_rows(report, names):
   """Returns the rows of the tile grid table: one per dispatch with a tile_grid."""
-  names = dispatch_names(report["dispatches"])
   rows = []
   for dispatch in report["dispatches"]:
     grid = dispatch.get("tile_grid")
@@ -465,8 +555,37 @@ def _tile_grid_rows(report):
   return rows
 
 
+def _telemetry_rows(report, names, key, schema, include_total=False):
+  """Returns rows for a telemetry table, filtered to tracing simulators."""
+  tracing_sims = {
+      simulator for dispatch in report["dispatches"]
+      for simulator, run in dispatch.get("runs", {}).items() if key in run
+  }
+  if not tracing_sims:
+    return []
+  leaf_count = sum(len(leaves) for _, leaves in schema)
+  missing = [None] * (leaf_count + int(include_total))
+  rows = []
+  for dispatch in report["dispatches"]:
+    name = names[(dispatch["executable"], dispatch["name"])]
+    for simulator, run in dispatch.get("runs", {}).items():
+      if simulator not in tracing_sims:
+        continue
+      telemetry = run.get(key)
+      if telemetry is None:
+        rows.append([name, simulator] + missing)
+        continue
+      values = [
+          telemetry[group][leaf] for group, leaves in schema for leaf in leaves
+      ]
+      prefix = [sum(values)] if include_total else []
+      rows.append([name, simulator] + prefix + values)
+  return rows
+
+
 def format_pretty(report):
   """Returns the report document |report| as markdown."""
+  names = dispatch_names(report["dispatches"])
   out = ["# CoralNPU workload report\n\n"]
   out += _summary_lines(report)
   out.append("\n## Dispatches\n\n")
@@ -480,8 +599,8 @@ def format_pretty(report):
       format_table([
           "dispatch", "simulator", "runs", "failed", "cycles", "kernel",
           "kinstret", "itcm", "data", "heap", "stack", "zvt"
-      ], _dispatch_rows(report)))
-  rows = _tile_grid_rows(report)
+      ], _dispatch_rows(report, names)))
+  rows = _tile_grid_rows(report, names)
   if rows:
     out.append("\n## Tile grid\n\n")
     out.append("The loop ranges of the root op, and its workgroup, DTCM and "
@@ -491,6 +610,44 @@ def format_pretty(report):
         format_table(
             ["dispatch", "op", "loops", "workgroup", "dtcm", "vector", "zvt"],
             rows))
+  inst_rows = _telemetry_rows(report,
+                              names,
+                              "inst_mix",
+                              _INST_MIX_SCHEMA,
+                              include_total=True)
+  if inst_rows:
+    out.append("\n## Instruction mix\n\n")
+    out.append(
+        "Total across all runs, whole-dispatch retired instruction counts "
+        "(includes CRT startup/teardown scalar instructions; Zvt and RVV "
+        "counts are kernel-only; counts are unweighted by hardware work or "
+        "RTL cycles).\n\n")
+    out.append(
+        format_table(
+            [
+                "dispatch", "simulator", "total", "mac", "move", "cfg", "cmp",
+                "ld", "st", "cfg", "cmp", "ld", "st", "oth"
+            ],
+            inst_rows,
+            groups=(("zvt", 3, 5), ("rvv", 6, 9), ("scalar", 10, 13)),
+        ))
+  mem_rows = _telemetry_rows(report, names, "mem_traffic", _MEM_TRAFFIC_SCHEMA)
+  if mem_rows:
+    out.append("\n## Memory traffic\n\n")
+    out.append(
+        "Total across all runs, whole-dispatch core load/store data bytes "
+        "(excludes instruction fetches and DMA engine transfers; DTCM "
+        "includes CRT setup, DDR is kernel-only).\n\n")
+    out.append(
+        format_table(
+            [
+                "dispatch", "simulator", "rd", "wr", "rd", "wr", "rd", "wr",
+                "rd", "wr"
+            ],
+            mem_rows,
+            groups=(("itcm", 2, 3), ("dtcm", 4, 5), ("ddr", 6, 7), ("other", 8,
+                                                                    9)),
+        ))
   return "".join(out)
 
 

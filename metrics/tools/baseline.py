@@ -88,6 +88,12 @@ METRIC_RULES = {
         "instret": {
             "kernel": LOWER,
         },
+        "mem_traffic": {
+            "ddr": {
+                "read_bytes": LOWER,
+                "write_bytes": LOWER,
+            },
+        },
         "memory": {
             "heap_used": LOWER,
             "stack_peak": LOWER,

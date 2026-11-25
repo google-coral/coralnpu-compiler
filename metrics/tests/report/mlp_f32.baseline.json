@@ -60,6 +60,12 @@
           "instret": {
             "kernel": 767
           },
+          "mem_traffic": {
+            "ddr": {
+              "read_bytes": 12416,
+              "write_bytes": 2048
+            }
+          },
           "memory": {
             "heap_used": 4144,
             "stack_peak": 140
@@ -112,6 +118,12 @@
           },
           "instret": {
             "kernel": 804
+          },
+          "mem_traffic": {
+            "ddr": {
+              "read_bytes": 4096,
+              "write_bytes": 1024
+            }
           },
           "memory": {
             "heap_used": 4144,

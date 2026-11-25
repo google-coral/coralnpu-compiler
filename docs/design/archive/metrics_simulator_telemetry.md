@@ -184,13 +184,13 @@ and `## Memory traffic` tables. `baseline.py` ratchets only DDR read/write bytes
 
 ### CL 2b — Workload Reports, DDR Baseline Ratchet & Archive
 
-- [ ] **Step 4 (`metrics/tools/{report.py,workload_report.py,baseline.py}`,
+- [x] **Step 4 (`metrics/tools/{report.py,workload_report.py,baseline.py}`,
   `metrics/tests/report/mlp_f32.baseline.json`)**: Aggregate `inst_mix` and
   `mem_traffic` atomically in `report.py`, add optional grouped headers to
   `format_table` ([metrics.md §3.2](../metrics.md)), enable `stack,inst,mem` in
   `workload_report.py`, ratchet DDR bytes (`<=`) in `baseline.py`, and refresh
   `mlp_f32.baseline.json`.
-- [ ] **CL 2b Tests, Doc & Archive Sync (`metrics/tests/{tools,report}/*`,
+- [x] **CL 2b Tests, Doc & Archive Sync (`metrics/tests/{tools,report}/*`,
   `metrics/README.md`, `docs/design/metrics.md`)**: Update `report_test.py` and
   `baseline_test.py` (grouped tables with zero-traffic width-floor,
   tracing-simulator filtering with `"n/a"`, DDR `<=` ratcheting, unratcheted
@@ -207,7 +207,7 @@ and `## Memory traffic` tables. `baseline.py` ratchets only DDR read/write bytes
 
 ## 4. Follow-Up Items (`metrics.md` TODOs / Buganizer `2161972`)
 
-- [ ] **Optional Per-Target `--stats-collect` Override for Large AOT Models**
+- [x] **Optional Per-Target `--stats-collect` Override for Large AOT Models**
       (`metrics.md` | `metrics/tools/{workload_report.py,defs.bzl}`): Add a
       `--stats-collect` CLI flag and `coralnpu_workload_report` attribute only
       if future Track 5 large AOT models hit high MPACT tracing overhead.

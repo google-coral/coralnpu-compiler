@@ -86,7 +86,9 @@ def _make_record(executable,
                  instret=750,
                  heap=4096,
                  stack=128,
-                 overflow=False):
+                 overflow=False,
+                 inst_mix=None,
+                 mem_traffic=None):
   """Returns a runtime stats record matching `coralnpu.stats.v1`."""
   record = {
       "schema": "coralnpu.stats.v1",
@@ -120,7 +122,56 @@ def _make_record(executable,
     record["cycles"] = cycles
   if instret is not None:
     record["instret"] = {"kernel": instret}
+  if inst_mix is not None:
+    record["inst_mix"] = inst_mix
+  if mem_traffic is not None:
+    record["mem_traffic"] = mem_traffic
   return record
+
+
+def _make_inst_mix():
+  """Returns a complete 11-bucket `inst_mix` dict."""
+  return {
+      "zvt": {
+          "mac": 32,
+          "move": 16,
+          "config": 4
+      },
+      "rvv": {
+          "compute": 48,
+          "load": 64,
+          "store": 16,
+          "config": 8
+      },
+      "scalar": {
+          "compute": 100,
+          "load": 52,
+          "store": 28,
+          "other": 52
+      },
+  }
+
+
+def _make_mem_traffic(ddr_read=12416, ddr_write=2048):
+  """Returns a complete 8-leaf `mem_traffic` dict."""
+  return {
+      "itcm": {
+          "read_bytes": 0,
+          "write_bytes": 0
+      },
+      "dtcm": {
+          "read_bytes": 640,
+          "write_bytes": 512
+      },
+      "ddr": {
+          "read_bytes": ddr_read,
+          "write_bytes": ddr_write
+      },
+      "other": {
+          "read_bytes": 0,
+          "write_bytes": 0
+      },
+  }
 
 
 def _make_full_report():
@@ -257,7 +308,9 @@ class BaselineTest(unittest.TestCase):
                      instret=70,
                      heap=512,
                      stack=128,
-                     overflow=False),
+                     overflow=False,
+                     inst_mix=_make_inst_mix(),
+                     mem_traffic=_make_mem_traffic()),
     ]
     full_report = report.build_report(bundles, records)
 
@@ -292,9 +345,108 @@ class BaselineTest(unittest.TestCase):
         "cycles_per_run.total",
         "cycles_per_run.kernel",
         "instret_per_run.kernel",
+        "inst_mix.zvt.mac",
+        "inst_mix.zvt.move",
+        "inst_mix.zvt.config",
+        "inst_mix.rvv.compute",
+        "inst_mix.rvv.load",
+        "inst_mix.rvv.store",
+        "inst_mix.rvv.config",
+        "inst_mix.scalar.compute",
+        "inst_mix.scalar.load",
+        "inst_mix.scalar.store",
+        "inst_mix.scalar.other",
+        "mem_traffic.itcm.read_bytes",
+        "mem_traffic.itcm.write_bytes",
+        "mem_traffic.dtcm.read_bytes",
+        "mem_traffic.dtcm.write_bytes",
+        "mem_traffic.other.read_bytes",
+        "mem_traffic.other.write_bytes",
         "memory.stack_overflow",
     }
     self.assertEqual(_collect_leaf_paths(run), run_rules | run_excluded)
+
+  def test_ddr_ratchet_and_unratcheted_inst_mix_and_tcm_traffic(self):
+    """Tests DDR byte <= ratcheting while ignoring inst_mix and ITCM/DTCM/other."""
+    bundles = [_make_bundle("exe", [_make_dispatch("matmul")])]
+    before_report = report.build_report(
+        bundles,
+        [
+            _make_record("exe",
+                         "matmul",
+                         simulator="mpact",
+                         inst_mix=_make_inst_mix(),
+                         mem_traffic=_make_mem_traffic(ddr_read=4096,
+                                                       ddr_write=0)),
+        ],
+    )
+    before = baseline.extract_baseline(before_report)
+    mpact_run = before["dispatches"][0]["runs"]["mpact"]
+    # Explicit 0 is captured in the baseline so 0 -> N increases are ratcheted,
+    # while inst_mix and non-DDR regions are dropped.
+    self.assertEqual(mpact_run["mem_traffic"],
+                     {"ddr": {
+                         "read_bytes": 4096,
+                         "write_bytes": 0
+                     }})
+    self.assertNotIn("inst_mix", mpact_run)
+
+    # Shifting inst_mix and ITCM/DTCM/other traffic produces zero diff.
+    shifted_mix = _make_inst_mix()
+    shifted_mix["zvt"]["mac"] += 100
+    shifted_traffic = _make_mem_traffic(ddr_read=4096, ddr_write=0)
+    shifted_traffic["itcm"]["read_bytes"] = 128
+    shifted_traffic["dtcm"]["read_bytes"] += 2048
+    shifted_traffic["other"]["write_bytes"] = 64
+    shifted_report = report.build_report(
+        bundles,
+        [
+            _make_record("exe",
+                         "matmul",
+                         simulator="mpact",
+                         inst_mix=shifted_mix,
+                         mem_traffic=shifted_traffic),
+        ],
+    )
+    self.assertFalse(
+        baseline.compare_reports(before, shifted_report).has_changes)
+
+    # Lower DDR read_bytes is an improvement (passes); 0 -> 64 DDR write_bytes
+    # is a regression (fails).
+    reg_report = report.build_report(
+        bundles,
+        [
+            _make_record("exe",
+                         "matmul",
+                         simulator="mpact",
+                         mem_traffic=_make_mem_traffic(ddr_read=2048,
+                                                       ddr_write=64)),
+        ],
+    )
+    diff = baseline.compare_reports(before, reg_report)
+    self.assertTrue(diff.has_failures)
+    self.assertEqual([d.metric for d in diff.improvements],
+                     ["mem_traffic.ddr.read_bytes"])
+    self.assertEqual([d.metric for d in diff.regressions],
+                     ["mem_traffic.ddr.write_bytes"])
+
+    # Missing baselined mem_traffic fails as regressions on both DDR leaves.
+    missing_report = report.build_report(
+        bundles, [_make_record("exe", "matmul", simulator="mpact")])
+    missing_diff = baseline.compare_reports(before, missing_report)
+    self.assertTrue(missing_diff.has_failures)
+    self.assertEqual(
+        {d.metric for d in missing_diff.regressions},
+        {"mem_traffic.ddr.read_bytes", "mem_traffic.ddr.write_bytes"},
+    )
+
+    # Forward-compatibility upgrade: an older baseline without mem_traffic
+    # ignores newly added mem_traffic in after until the baseline is refreshed.
+    older_baseline = baseline.extract_baseline(missing_report)
+    self.assertNotIn("mem_traffic",
+                     older_baseline["dispatches"][0]["runs"]["mpact"])
+    self.assertFalse(
+        baseline.compare_reports(older_baseline, before_report).has_changes)
 
   def test_compare_polarities_and_non_zvt_scalar_fpga(self):
     """Tests <=, >=, == rules across Zvt, non-Zvt, scalar, and FPGA workloads."""
