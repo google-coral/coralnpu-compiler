@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CoralNPU Compiler Team <coralnpu@google.com>
+Date: Wed, 25 Nov 2026 09:55:00 -0800
+Subject: [PATCH] [LLVMCPU] Preserve scalable vector dims in
+ ExpandMulSIExtended
+
+ExpandMulSIExtended constructed wideType with VectorType::get(shape, i64),
+dropping scalableDims and failing verification on scalable vector
+tosa.apply_scale ops on RISC-V Zve32*. Use vecTy.clone(wideType) instead.
+
+Upstream-status: Pending upstream (ExpandMulSIExtended scalable-vector fix).
+---
+ .../Codegen/LLVMCPU/ConvertToLLVM.cpp         |  2 +-
+ .../LLVMCPU/test/apply_scale_lowering.mlir    | 37 +++++++++++++++++++
+ 2 files changed, 38 insertions(+), 1 deletion(-)
+
+diff --git a/compiler/src/iree/compiler/Codegen/LLVMCPU/ConvertToLLVM.cpp b/compiler/src/iree/compiler/Codegen/LLVMCPU/ConvertToLLVM.cpp
+index 6ab220b1f..c727555b7 100644
+--- a/compiler/src/iree/compiler/Codegen/LLVMCPU/ConvertToLLVM.cpp
++++ b/compiler/src/iree/compiler/Codegen/LLVMCPU/ConvertToLLVM.cpp
+@@ -995,7 +995,7 @@ public:
+     // Shift amount necessary to extract the high bits from widened result.
+     TypedAttr shiftValAttr = rewriter.getI64IntegerAttr(32);
+     if (auto vecTy = dyn_cast<VectorType>(resultType)) {
+-      wideType = VectorType::get(vecTy.getShape(), wideType);
++      wideType = vecTy.clone(wideType);
+       shiftValAttr =
+           SplatElementsAttr::get(cast<ShapedType>(wideType), shiftValAttr);
+     }
+diff --git a/compiler/src/iree/compiler/Codegen/LLVMCPU/test/apply_scale_lowering.mlir b/compiler/src/iree/compiler/Codegen/LLVMCPU/test/apply_scale_lowering.mlir
+index 400aa32fe..3bec17956 100644
+--- a/compiler/src/iree/compiler/Codegen/LLVMCPU/test/apply_scale_lowering.mlir
++++ b/compiler/src/iree/compiler/Codegen/LLVMCPU/test/apply_scale_lowering.mlir
+@@ -314,3 +314,40 @@ hal.executable private @apply_scale_zve32f {
+ //       CHECK:   %[[MULLOW:.*]] = llvm.mul %[[LHS]], %[[RHS]] : vector<2xi32>
+ //       CHECK:   %[[SHR:.*]]    = llvm.lshr %[[MULEXT]], %{{.*}} : vector<2xi64>
+ //  CHECK-NEXT:   llvm.trunc %[[SHR]] : vector<2xi64> to vector<2xi32>
++
++// -----
++
++#pipeline_layout = #hal.pipeline.layout<bindings = [
++  #hal.pipeline.binding<storage_buffer>,
++  #hal.pipeline.binding<storage_buffer>
++]>
++hal.executable private @apply_scale_zve32x_scalable {
++  hal.executable.variant public @embedded_elf_riscv_32 target(<"llvm-cpu", "embedded-elf-riscv_32", {cpu_features = "+m,+f,+zve32x", data_layout = "e-m:e-p:32:32-i64:64-n32-S128", native_vector_size = 16 : index, target_triple = "riscv32-unknown-unknown-eabi-elf"}>) {
++    hal.executable.export public @apply_scale_zve32x_scalable ordinal(0) layout(#pipeline_layout) count(%arg0: !hal.device, %arg1: index, %arg2: index, %arg3: index) -> (index, index, index) {
++      %x, %y, %z = iree_tensor_ext.dispatch.workgroup_count_from_slice()
++      hal.return %x, %y, %z : index, index, index
++    }
++    builtin.module {
++      func.func @apply_scale_zve32x_scalable() {
++        %cst = arith.constant dense<19689> : vector<[2]xi32>
++        %cst_0 = arith.constant dense<15> : vector<[2]xi8>
++        %c0 = arith.constant 0 : index
++        %0 = hal.interface.binding.subspan layout(#pipeline_layout) binding(0) alignment(64) offset(%c0) : memref<256xi32>
++        %1 = hal.interface.binding.subspan layout(#pipeline_layout) binding(1) alignment(64) offset(%c0) : memref<256xi32>
++        %2 = vector.load %0[%c0] : memref<256xi32>, vector<[2]xi32>
++        %3 = tosa.apply_scale %2, %cst, %cst_0 rounding_mode<SINGLE_ROUND> : (vector<[2]xi32>, vector<[2]xi32>, vector<[2]xi8>) -> vector<[2]xi32>
++        vector.store %3, %1[%c0] : memref<256xi32>, vector<[2]xi32>
++        return
++      }
++    }
++  }
++}
++
++// ExpandMulSIExtended must preserve scalable dimensions for scalable vectors.
++// CHECK-LABEL: llvm.func @apply_scale_zve32x_scalable
++//       CHECK:   %[[LHS:.+]]    = llvm.load %{{.+}} <alignment = 4> : !llvm.ptr -> vector<[2]xi32>
++//       CHECK:   %[[LHSEXT:.+]] = llvm.sext %[[LHS]] : vector<[2]xi32> to vector<[2]xi64>
++//       CHECK:   %[[MULEXT:.+]] = llvm.mul %[[LHSEXT]], %{{.+}} : vector<[2]xi64>
++//       CHECK:   %[[MULLOW:.+]] = llvm.mul %[[LHS]], %{{.+}} : vector<[2]xi32>
++//       CHECK:   %[[SHR:.+]]    = llvm.lshr %[[MULEXT]], %{{.+}} : vector<[2]xi64>
++//  CHECK-NEXT:   llvm.trunc %[[SHR]] : vector<[2]xi64> to vector<[2]xi32>
+-- 
+2.56.1.987.g2ec0ab4260-goog
+

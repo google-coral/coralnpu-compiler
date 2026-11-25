@@ -275,25 +275,18 @@ def CoralNPUPromoteBF16Accumulator : Pass<"coralnpu-promote-bf16-accumulator"> {
   }];
 }
 
-def CoralNPURaiseApplyScale : Pass<"coralnpu-raise-apply-scale"> {
-  let summary = "Raise the 64-bit expansion of tosa.apply_scale back to the op";
+def CoralNPUFoldIdentityBroadcast : Pass<"coralnpu-fold-identity-broadcast"> {
+  let summary = "Fold identity scf.if dynamic-broadcast branches";
   let description = [{
-    IREE's TOSA input conversion lowers tosa.apply_scale to 64-bit integer
-    arithmetic, which targets without 64-bit vector elements, such as
-    CoralNPU (Zve32x/Zve32f), scalarize. This pass recovers tosa.apply_scale
-    from that arithmetic (and folds identity scf.if dynamic-broadcast
-    branches), so that codegen lowers it with 32-bit operations on those
-    targets. Scheduled in global preprocessing, before GlobalOptimization's
-    integer optimizations and the affinity annotation; modules that target
-    only other devices are left as they are.
+    Folds TosaToLinalg's rank >= 3 `scf.if (dim == 1)` dynamic-broadcast
+    guards when the `then` branch broadcasts a dimension of size `dim` to an
+    output `tensor.empty` of the same dynamic size `dim` (making the branch
+    an identity copy). Scheduled in global preprocessing, before
+    GlobalOptimization and DispatchCreation; host-only modules are skipped.
   }];
   let constructor = [{
-    ::mlir::coralnpu_compiler::createCoralNPURaiseApplyScalePass()
+    ::mlir::coralnpu_compiler::createCoralNPUFoldIdentityBroadcastPass()
   }];
-  let dependentDialects = [
-    "::mlir::arith::ArithDialect",
-    "::mlir::tosa::TosaDialect"
-  ];
 }
 
 def CoralNPUMatrixCodegen : InterfacePass<"coralnpu-matrix-codegen", "mlir::FunctionOpInterface"> {

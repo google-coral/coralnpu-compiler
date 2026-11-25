@@ -37,6 +37,7 @@ iree_cc_library(
     "CoralNPUApproximateMath.cpp"
     "CoralNPUClampBufferAlignment.cpp"
     "CoralNPUDumpAffinityExecutionProfile.cpp"
+    "CoralNPUFoldIdentityBroadcast.cpp"
     "CoralNPULimitLoopUnrolling.cpp"
     "CoralNPULowerDTCMCopies.cpp"
     "CoralNPUMaterializeDeviceTopology.cpp"
@@ -44,7 +45,6 @@ iree_cc_library(
     "CoralNPUOptimizeVectorLoops.cpp"
     "CoralNPUPromoteBF16Accumulator.cpp"
     "CoralNPUPromoteOperands.cpp"
-    "CoralNPURaiseApplyScale.cpp"
     "CoralNPURestoreConvInputChannel.cpp"
     "CoralNPUTileSizeSelectionDTCM.cpp"
     "CoralNPUTileSizeSelectionFootprint.cpp"
@@ -90,7 +90,6 @@ iree_cc_library(
     MLIRSideEffectInterfaces
     MLIRTensorDialect
     MLIRTilingInterface
-    MLIRTosaDialect
     MLIRTransformUtils
     MLIRValueBoundsOpInterface
     MLIRVectorDialect

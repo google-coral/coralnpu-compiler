@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CoralNPU Compiler Team <coralnpu@google.com>
+Date: Wed, 25 Nov 2026 00:45:00 -0800
+Subject: [PATCH] [llvmcpu] Exclude +zve64f and +zve64d from 32-bit apply_scale
+
+Exclude +zve64f and +zve64d alongside +v and +zve64x when choosing
+32-bit tosa.apply_scale lowering in ConvertToLLVM, matching
+hasAnyVFeature in CPUUtils.cpp and the RISC-V vector spec where
+Zve64f and Zve64d imply Zve64x.
+
+Upstream-status: Pending upstream (Zve32x vs Zve64f/d apply_scale width fix).
+---
+ .../Codegen/LLVMCPU/ConvertToLLVM.cpp         |  4 +-
+ .../LLVMCPU/test/apply_scale_lowering.mlir    | 86 +++++++++++++++++++
+ 2 files changed, 89 insertions(+), 1 deletion(-)
+
+diff --git a/compiler/src/iree/compiler/Codegen/LLVMCPU/ConvertToLLVM.cpp b/compiler/src/iree/compiler/Codegen/LLVMCPU/ConvertToLLVM.cpp
+index e7502526d..6ab220b1f 100644
+--- a/compiler/src/iree/compiler/Codegen/LLVMCPU/ConvertToLLVM.cpp
++++ b/compiler/src/iree/compiler/Codegen/LLVMCPU/ConvertToLLVM.cpp
+@@ -1158,7 +1158,9 @@ void ConvertToLLVMPass::runOnOperation() {
+     // TODO(#9440) Simplify logic when 'cpu_features' is simplified.
+     use32BitImpl =
+         (hasZve32xFeature(targetConfig) || hasZve32fFeature(targetConfig)) &&
+-        !hasVFeature(targetConfig) && !hasZve64xFeature(targetConfig);
++        !hasVFeature(targetConfig) && !hasZve64xFeature(targetConfig) &&
++        !hasFeature(targetConfig, "+zve64f") &&
++        !hasFeature(targetConfig, "+zve64d");
+   }
+   tosa::populateTosaRescaleToArithConversionPatterns(&patterns, use32BitImpl);
+ 
+diff --git a/compiler/src/iree/compiler/Codegen/LLVMCPU/test/apply_scale_lowering.mlir b/compiler/src/iree/compiler/Codegen/LLVMCPU/test/apply_scale_lowering.mlir
+index 2121e12d2..400aa32fe 100644
+--- a/compiler/src/iree/compiler/Codegen/LLVMCPU/test/apply_scale_lowering.mlir
++++ b/compiler/src/iree/compiler/Codegen/LLVMCPU/test/apply_scale_lowering.mlir
+@@ -131,6 +131,92 @@ hal.executable private @apply_scale_zve64x {
+ 
+ // -----
+ 
++#pipeline_layout = #hal.pipeline.layout<bindings = [
++  #hal.pipeline.binding<storage_buffer>,
++  #hal.pipeline.binding<storage_buffer>
++]>
++#executable_target_embedded_elf_riscv_64_ = #hal.executable.target<"llvm-cpu", "embedded-elf-riscv_64", {
++  cpu_features = "+m,+a,+f,+d,+c,+zvl512b,+zve32x,+zve64f",
++  data_layout = "e-m:e-p:64:64-i64:64-i128:128-n64-S128",
++  native_vector_size = 512 : index,
++  target_triple = "riscv64-none-elf"
++}>
++#map = affine_map<()[s0] -> (s0 ceildiv 2)>
++#translation = #iree_codegen.translation_info<pipeline = #iree_cpu.pipeline<DoubleTilingExpert>>
++hal.executable private @apply_scale_zve64f {
++  hal.executable.variant public @embedded_elf_riscv_64 target(#executable_target_embedded_elf_riscv_64_) {
++    hal.executable.export public @apply_scale_zve64f ordinal(0) layout(#pipeline_layout) count(%arg0: !hal.device, %arg1: index, %arg2: index, %arg3: index) -> (index, index, index) {
++      %c1 = arith.constant 1 : index
++      %0 = affine.apply #map()[%arg1]
++      hal.return %0, %c1, %c1 : index, index, index
++    } attributes {translation_info = #translation}
++    builtin.module {
++      func.func @apply_scale_zve64f() {
++        %cst = arith.constant dense<19689> : vector<2xi32>
++        %cst_0 = arith.constant dense<15> : vector<2xi8>
++        %c0 = arith.constant 0 : index
++        %0 = hal.interface.binding.subspan layout(#pipeline_layout) binding(0) alignment(64) offset(%c0) : memref<2xi32>
++        %1 = hal.interface.binding.subspan layout(#pipeline_layout) binding(1) alignment(64) offset(%c0) : memref<2xi32>
++        %2 = vector.load %0[%c0] : memref<2xi32>, vector<2xi32>
++        %3 = tosa.apply_scale %2, %cst, %cst_0 rounding_mode<SINGLE_ROUND> : (vector<2xi32>, vector<2xi32>, vector<2xi8>) -> vector<2xi32>
++        vector.store %3, %1[%c0] : memref<2xi32>, vector<2xi32>
++        return
++      }
++    }
++  }
++}
++
++// 64-bit lowering is used when '+zve64f' is present alongside '+zve32x'.
++// CHECK-LABEL: llvm.func @apply_scale_zve64f
++//       CHECK:   %[[ADD:.*]] = llvm.add %{{.*}}, %{{.*}} : vector<2xi64>
++//  CHECK-NEXT:   %[[SHR:.*]] = llvm.ashr %[[ADD]], %{{.*}} : vector<2xi64>
++//  CHECK-NEXT:   llvm.trunc %[[SHR]] : vector<2xi64> to vector<2xi32>
++
++// -----
++
++#pipeline_layout = #hal.pipeline.layout<bindings = [
++  #hal.pipeline.binding<storage_buffer>,
++  #hal.pipeline.binding<storage_buffer>
++]>
++#executable_target_embedded_elf_riscv_64_ = #hal.executable.target<"llvm-cpu", "embedded-elf-riscv_64", {
++  cpu_features = "+m,+a,+f,+d,+c,+zvl512b,+zve32x,+zve64d",
++  data_layout = "e-m:e-p:64:64-i64:64-i128:128-n64-S128",
++  native_vector_size = 512 : index,
++  target_triple = "riscv64-none-elf"
++}>
++#map = affine_map<()[s0] -> (s0 ceildiv 2)>
++#translation = #iree_codegen.translation_info<pipeline = #iree_cpu.pipeline<DoubleTilingExpert>>
++hal.executable private @apply_scale_zve64d {
++  hal.executable.variant public @embedded_elf_riscv_64 target(#executable_target_embedded_elf_riscv_64_) {
++    hal.executable.export public @apply_scale_zve64d ordinal(0) layout(#pipeline_layout) count(%arg0: !hal.device, %arg1: index, %arg2: index, %arg3: index) -> (index, index, index) {
++      %c1 = arith.constant 1 : index
++      %0 = affine.apply #map()[%arg1]
++      hal.return %0, %c1, %c1 : index, index, index
++    } attributes {translation_info = #translation}
++    builtin.module {
++      func.func @apply_scale_zve64d() {
++        %cst = arith.constant dense<19689> : vector<2xi32>
++        %cst_0 = arith.constant dense<15> : vector<2xi8>
++        %c0 = arith.constant 0 : index
++        %0 = hal.interface.binding.subspan layout(#pipeline_layout) binding(0) alignment(64) offset(%c0) : memref<2xi32>
++        %1 = hal.interface.binding.subspan layout(#pipeline_layout) binding(1) alignment(64) offset(%c0) : memref<2xi32>
++        %2 = vector.load %0[%c0] : memref<2xi32>, vector<2xi32>
++        %3 = tosa.apply_scale %2, %cst, %cst_0 rounding_mode<SINGLE_ROUND> : (vector<2xi32>, vector<2xi32>, vector<2xi8>) -> vector<2xi32>
++        vector.store %3, %1[%c0] : memref<2xi32>, vector<2xi32>
++        return
++      }
++    }
++  }
++}
++
++// 64-bit lowering is used when '+zve64d' is present alongside '+zve32x'.
++// CHECK-LABEL: llvm.func @apply_scale_zve64d
++//       CHECK:   %[[ADD:.*]] = llvm.add %{{.*}}, %{{.*}} : vector<2xi64>
++//  CHECK-NEXT:   %[[SHR:.*]] = llvm.ashr %[[ADD]], %{{.*}} : vector<2xi64>
++//  CHECK-NEXT:   llvm.trunc %[[SHR]] : vector<2xi64> to vector<2xi32>
++
++// -----
++
+ #pipeline_layout = #hal.pipeline.layout<bindings = [
+   #hal.pipeline.binding<storage_buffer>,
+   #hal.pipeline.binding<storage_buffer>
+-- 
+2.56.1.987.g2ec0ab4260-goog
+

@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CoralNPU Compiler Team <coralnpu@google.com>
+Date: Wed, 25 Nov 2026 00:45:00 -0800
+Subject: [PATCH] [mlir][tosa] Widen narrow operands in
+ ApplyScale32BitOpConverter
+
+ApplyScale32BitOpConverter passed value and multiplier directly to
+arith.mulsi_extended without checking multiplier width or sign-extending
+< 32-bit operands (such as i16 multipliers emitted by tosa.rescale with
+scale32 = false) to i32, producing invalid mixed-width mulsi_extended ops.
+Reject > 32-bit multipliers, sign-extend < 32-bit value/multiplier
+operands to i32 before arith.mulsi_extended, and avoid invalid
+i64-to-i64 extsi for i64 multipliers in ApplyScaleGenericOpConverter.
+
+Upstream-status: Pending upstream (TosaToArith 32-bit apply_scale widening fix).
+---
+ .../Conversion/TosaToArith/TosaToArith.cpp    | 23 ++++++++----
+ .../Conversion/TosaToArith/tosa-to-arith.mlir | 37 +++++++++++++++++++
+ 2 files changed, 53 insertions(+), 7 deletions(-)
+
+diff --git a/mlir/lib/Conversion/TosaToArith/TosaToArith.cpp b/mlir/lib/Conversion/TosaToArith/TosaToArith.cpp
+index 67eb9fdb4..645a1461c 100644
+--- a/mlir/lib/Conversion/TosaToArith/TosaToArith.cpp
++++ b/mlir/lib/Conversion/TosaToArith/TosaToArith.cpp
+@@ -89,8 +89,9 @@ public:
+     Value value64 = value;
+     if (getElementTypeOrSelf(valueTy) != rewriter.getI64Type())
+       value64 = arith::ExtSIOp::create(rewriter, loc, i64Ty, value);
+-    Value multiplier64 =
+-        arith::ExtSIOp::create(rewriter, loc, i64Ty, multiplier32);
++    Value multiplier64 = multiplier32;
++    if (getElementTypeOrSelf(multiplier32.getType()) != rewriter.getI64Type())
++      multiplier64 = arith::ExtSIOp::create(rewriter, loc, i64Ty, multiplier32);
+     Value multiply64 =
+         arith::MulIOp::create(rewriter, loc, value64, multiplier64);
+ 
+@@ -141,13 +142,21 @@ public:
+     Type resultTy = op.getType();
+     Type i32Ty = matchContainerType(rewriter.getI32Type(), resultTy);
+ 
+-    Value value = op.getValue();
+-    if (getElementTypeOrSelf(value.getType()).getIntOrFloatBitWidth() > 32) {
+-      return failure();
+-    }
+-
+     Value value32 = op.getValue();
+     Value multiplier32 = op.getMultiplier();
++    unsigned valueBits =
++        getElementTypeOrSelf(value32.getType()).getIntOrFloatBitWidth();
++    unsigned multiplierBits =
++        getElementTypeOrSelf(multiplier32.getType()).getIntOrFloatBitWidth();
++    if (valueBits > 32 || multiplierBits > 32) {
++      return failure();
++    }
++    if (valueBits < 32) {
++      value32 = arith::ExtSIOp::create(rewriter, loc, i32Ty, value32);
++    }
++    if (multiplierBits < 32) {
++      multiplier32 = arith::ExtSIOp::create(rewriter, loc, i32Ty, multiplier32);
++    }
+     Value shift32 = arith::ExtUIOp::create(rewriter, loc, i32Ty, op.getShift());
+ 
+     // Constants used during the scaling operation.
+diff --git a/mlir/test/Conversion/TosaToArith/tosa-to-arith.mlir b/mlir/test/Conversion/TosaToArith/tosa-to-arith.mlir
+index a2c83812c..678768b4e 100644
+--- a/mlir/test/Conversion/TosaToArith/tosa-to-arith.mlir
++++ b/mlir/test/Conversion/TosaToArith/tosa-to-arith.mlir
+@@ -165,3 +165,40 @@ func.func @apply_scale_test_i64(%arg0 : i64, %arg1 : i32, %arg2 : i8) -> (i32) {
+   %res = tosa.apply_scale %arg0, %arg1, %arg2 rounding_mode<DOUBLE_ROUND> : (i64, i32, i8) -> i32
+   return %res : i32
+ }
++
++// -----
++
++// CHECK-LABEL: @apply_scale_test_narrow_operands
++// SCALE: tosa.apply_scale
++func.func @apply_scale_test_narrow_operands(%arg0 : i8, %arg1 : i16, %arg2 : i8) -> (i32) {
++  // CHECK-DAG: %[[V32:.+]] = arith.extsi %arg0 : i8 to i32
++  // CHECK-DAG: %[[M32:.+]] = arith.extsi %arg1 : i16 to i32
++  // CHECK-DAG: arith.mulsi_extended %[[V32]], %[[M32]] : i32
++  %res = tosa.apply_scale %arg0, %arg1, %arg2 rounding_mode<SINGLE_ROUND> : (i8, i16, i8) -> i32
++  return %res : i32
++}
++
++// -----
++
++// CHECK-LABEL: @apply_scale_test_i48_multiplier
++// SCALE: tosa.apply_scale
++func.func @apply_scale_test_i48_multiplier(%arg0 : i32, %arg1 : i48, %arg2 : i8) -> (i32) {
++  // CHECK-NOT: arith.mulsi_extended
++  // CHECK-DAG: %[[V64:.+]] = arith.extsi %arg0 : i32 to i64
++  // CHECK-DAG: %[[M64:.+]] = arith.extsi %arg1 : i48 to i64
++  // CHECK-DAG: arith.muli %[[V64]], %[[M64]] : i64
++  %res = tosa.apply_scale %arg0, %arg1, %arg2 rounding_mode<SINGLE_ROUND> : (i32, i48, i8) -> i32
++  return %res : i32
++}
++
++// -----
++
++// CHECK-LABEL: @apply_scale_test_i64_multiplier
++// SCALE: tosa.apply_scale
++func.func @apply_scale_test_i64_multiplier(%arg0 : i32, %arg1 : i64, %arg2 : i8) -> (i32) {
++  // CHECK-NOT: arith.mulsi_extended
++  // CHECK-DAG: %[[V64:.+]] = arith.extsi %arg0 : i32 to i64
++  // CHECK-DAG: arith.muli %[[V64]], %arg1 : i64
++  %res = tosa.apply_scale %arg0, %arg1, %arg2 rounding_mode<SINGLE_ROUND> : (i32, i64, i8) -> i32
++  return %res : i32
++}
+-- 
+2.56.1.987.g2ec0ab4260-goog
+

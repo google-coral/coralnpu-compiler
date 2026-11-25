@@ -77,7 +77,7 @@ createCoralNPURestoreConvInputChannelPass();
 
 std::unique_ptr<Pass> createCoralNPUPromoteBF16AccumulatorPass();
 
-std::unique_ptr<Pass> createCoralNPURaiseApplyScalePass();
+std::unique_ptr<Pass> createCoralNPUFoldIdentityBroadcastPass();
 
 std::unique_ptr<InterfacePass<mlir::FunctionOpInterface>>
 createCoralNPUMatrixCodegenPass();

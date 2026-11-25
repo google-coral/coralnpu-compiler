@@ -1,0 +1,687 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CoralNPU Compiler Team <coralnpu@google.com>
+Date: Wed, 25 Nov 2026 09:55:00 -0800
+Subject: [PATCH] [SelectionDAG] Match MULH with narrower extends in
+ combineShiftToMULH
+
+combineShiftToMULH previously only swapped operands when the LHS was not
+an extend at all (missing e.g. zext i8 * sext i32), rejected matching-opcode
+extends whose source width differed from NarrowVT (missing e.g. sext i32 *
+sext i16), and bailed out when both operands were narrower than half-width
+(missing e.g. zext i8 * sext i16 or sext i16 * sext i16). Check the shift
+amount and type/operation legality before creating nodes, swap when only
+RHS is half-width, route differing RHS extend widths through the
+known/significant-bits path, and handle narrower-than-half-width operand
+pairs via WideVT / 2 when WideVT is not legal (avoiding AVX-512 v8i64
+regressions while improving SSE2/SSE4.1/AVX2 in X86/pmulh.ll and Zve32*).
+
+Upstream-status: Pending upstream (DAGCombiner MULH narrower-extend fix).
+---
+ llvm/lib/CodeGen/SelectionDAG/DAGCombiner.cpp | 189 +++++++++-------
+ .../RISCV/rvv/mulh-narrow-ext-zve32.ll        | 204 ++++++++++++++++++
+ llvm/test/CodeGen/X86/pmulh.ll                | 184 ++++++----------
+ 3 files changed, 390 insertions(+), 187 deletions(-)
+ create mode 100644 llvm/test/CodeGen/RISCV/rvv/mulh-narrow-ext-zve32.ll
+
+diff --git a/llvm/lib/CodeGen/SelectionDAG/DAGCombiner.cpp b/llvm/lib/CodeGen/SelectionDAG/DAGCombiner.cpp
+index af114462e..8b17f0202 100644
+--- a/llvm/lib/CodeGen/SelectionDAG/DAGCombiner.cpp
++++ b/llvm/lib/CodeGen/SelectionDAG/DAGCombiner.cpp
+@@ -11359,7 +11359,8 @@ SDValue DAGCombiner::visitSHL(SDNode *N) {
+ // (srl (mul (zext i32:$a to i64), (zext i32:$a to i64)), 32) -> (mulhu $a, $b)
+ // (sra (mul (sext i32:$a to i64), (sext i32:$a to i64)), 32) -> (mulhs $a, $b)
+ static SDValue combineShiftToMULH(SDNode *N, const SDLoc &DL, SelectionDAG &DAG,
+-                                  const TargetLowering &TLI) {
++                                  const TargetLowering &TLI, bool LegalTypes,
++                                  bool LegalOperations) {
+   assert((N->getOpcode() == ISD::SRL || N->getOpcode() == ISD::SRA) &&
+          "SRL or SRA node is required here!");
+ 
+@@ -11374,84 +11375,52 @@ static SDValue combineShiftToMULH(SDNode *N, const SDLoc &DL, SelectionDAG &DAG,
+   if (ShiftOperand.getOpcode() != ISD::MUL)
+     return SDValue();
+ 
+-  // Both operands must be equivalent extend nodes.
+-  SDValue LeftOp = ShiftOperand.getOperand(0);
+-  SDValue RightOp = ShiftOperand.getOperand(1);
+-
+-  if (LeftOp.getOpcode() != ISD::SIGN_EXTEND &&
+-      LeftOp.getOpcode() != ISD::ZERO_EXTEND)
+-    std::swap(LeftOp, RightOp);
+-
+-  bool IsSignExt = LeftOp.getOpcode() == ISD::SIGN_EXTEND;
+-  bool IsZeroExt = LeftOp.getOpcode() == ISD::ZERO_EXTEND;
+-
+-  if (!IsSignExt && !IsZeroExt)
++  // Check the shift amount against half of WideVT's scalar width early,
++  // before running KnownBits / MaxSignificantBits analyses or creating nodes.
++  EVT WideVT = ShiftOperand.getValueType();
++  unsigned WideVTSize = WideVT.getScalarSizeInBits();
++  if (WideVTSize % 2 != 0)
++    return SDValue();
++  unsigned NarrowVTSize = WideVTSize / 2;
++  if (ShiftAmtSrc->getAPIntValue() != NarrowVTSize)
+     return SDValue();
+ 
+-  EVT NarrowVT = LeftOp.getOperand(0).getValueType();
+-  unsigned NarrowVTSize = NarrowVT.getScalarSizeInBits();
+-
+-  // return true if U may use the lower bits of its operands
+-  auto UserOfLowerBits = [NarrowVTSize](SDNode *U) {
+-    if (U->getOpcode() != ISD::SRL && U->getOpcode() != ISD::SRA) {
+-      return true;
+-    }
+-    ConstantSDNode *UShiftAmtSrc = isConstOrConstSplat(U->getOperand(1));
+-    if (!UShiftAmtSrc) {
+-      return true;
+-    }
+-    unsigned UShiftAmt = UShiftAmtSrc->getZExtValue();
+-    return UShiftAmt < NarrowVTSize;
++  // Match sign/zero extended multiply operands that fit in NarrowVTSize.
++  SDValue LeftOp = ShiftOperand.getOperand(0);
++  SDValue RightOp = ShiftOperand.getOperand(1);
++  auto IsExt = [](SDValue V) {
++    return V.getOpcode() == ISD::SIGN_EXTEND ||
++           V.getOpcode() == ISD::ZERO_EXTEND;
++  };
++  auto IsHalfWidthExt = [&](SDValue V) {
++    return IsExt(V) &&
++           V.getOperand(0).getValueType().getScalarSizeInBits() == NarrowVTSize;
++  };
++  auto IsNarrowerExt = [&](SDValue V) {
++    return IsExt(V) &&
++           V.getOperand(0).getValueType().getScalarSizeInBits() < NarrowVTSize;
+   };
+ 
+-  // If the lower part of the MUL is also used and MUL_LOHI is supported
+-  // do not introduce the MULH in favor of MUL_LOHI
+-  unsigned MulLoHiOp = IsSignExt ? ISD::SMUL_LOHI : ISD::UMUL_LOHI;
+-  if (!ShiftOperand.hasOneUse() &&
+-      TLI.isOperationLegalOrCustom(MulLoHiOp, NarrowVT) &&
+-      llvm::any_of(ShiftOperand->users(), UserOfLowerBits)) {
+-    return SDValue();
+-  }
++  if (!IsHalfWidthExt(LeftOp) && IsHalfWidthExt(RightOp))
++    std::swap(LeftOp, RightOp);
+ 
+-  SDValue MulhRightOp;
+-  if (LeftOp.getOpcode() != RightOp.getOpcode()) {
+-    if (IsZeroExt && ShiftOperand.hasOneUse() &&
+-        DAG.computeKnownBits(RightOp).countMaxActiveBits() <= NarrowVTSize) {
+-      MulhRightOp = DAG.getNode(ISD::TRUNCATE, DL, NarrowVT, RightOp);
+-    } else if (IsSignExt && ShiftOperand.hasOneUse() &&
+-               DAG.ComputeMaxSignificantBits(RightOp) <= NarrowVTSize) {
+-      MulhRightOp = DAG.getNode(ISD::TRUNCATE, DL, NarrowVT, RightOp);
+-    } else {
+-      return SDValue();
+-    }
++  EVT NarrowVT;
++  bool UseHalfWidthLeft = IsHalfWidthExt(LeftOp);
++  if (UseHalfWidthLeft) {
++    NarrowVT = LeftOp.getOperand(0).getValueType();
+   } else {
+-    // Check that the two extend nodes are the same type.
+-    if (NarrowVT != RightOp.getOperand(0).getValueType())
++    // Only synthesize a narrower half-width type when WideVT itself is not
++    // legal; otherwise targets with legal wide multiplies (e.g., AVX-512
++    // v8i64 vpmuldq) can regress when NarrowVT MULH is custom-lowered.
++    if (!ShiftOperand.hasOneUse() || TLI.isTypeLegal(WideVT) ||
++        (!IsNarrowerExt(LeftOp) && !IsNarrowerExt(RightOp)))
+       return SDValue();
+-    MulhRightOp = RightOp.getOperand(0);
++    NarrowVT = WideVT.changeElementType(
++        *DAG.getContext(), EVT::getIntegerVT(*DAG.getContext(), NarrowVTSize));
+   }
+-
+-  EVT WideVT = LeftOp.getValueType();
+-  // Proceed with the transformation if the wide types match.
+-  assert((WideVT == RightOp.getValueType()) &&
+-         "Cannot have a multiply node with two different operand types.");
+-
+-  // Proceed with the transformation if the wide type is twice as large
+-  // as the narrow type.
+-  if (WideVT.getScalarSizeInBits() != 2 * NarrowVTSize)
++  if (LegalTypes && !TLI.isTypeLegal(NarrowVT))
+     return SDValue();
+ 
+-  // Check the shift amount with the narrow type size.
+-  // Proceed with the transformation if the shift amount is the width
+-  // of the narrow type.
+-  unsigned ShiftAmt = ShiftAmtSrc->getZExtValue();
+-  if (ShiftAmt != NarrowVTSize)
+-    return SDValue();
+-
+-  // If the operation feeding into the MUL is a sign extend (sext),
+-  // we use mulhs. Othewise, zero extends (zext) use mulhu.
+-  unsigned MulhOpcode = IsSignExt ? ISD::MULHS : ISD::MULHU;
+-
+   // Combine to mulh if mulh is legal/custom for the narrow type on the target
+   // or if it is a vector type then we could transform to an acceptable type and
+   // rely on legalization to split/combine the result.
+@@ -11461,11 +11430,81 @@ static SDValue combineShiftToMULH(SDNode *N, const SDLoc &DL, SelectionDAG &DAG,
+     if (TransformVT.getScalarType() != NarrowVT.getScalarType())
+       return SDValue();
+   }
+-  if (!TLI.isOperationLegalOrCustom(MulhOpcode, TransformVT))
+-    return SDValue();
+ 
++  // Proceed with the transformation if the wide types match.
++  assert((WideVT == RightOp.getValueType()) &&
++         "Cannot have a multiply node with two different operand types.");
++
++  unsigned MulhOpcode = ISD::DELETED_NODE;
++  bool NeedsTruncLeft = false;
++  bool NeedsTruncRight = false;
++  if (UseHalfWidthLeft) {
++    bool IsSignExt = LeftOp.getOpcode() == ISD::SIGN_EXTEND;
++    MulhOpcode = IsSignExt ? ISD::MULHS : ISD::MULHU;
++    if (!TLI.isOperationLegalOrCustom(MulhOpcode, TransformVT,
++                                      /*LegalOnly=*/LegalOperations))
++      return SDValue();
++
++    // return true if U may use the lower bits of its operands
++    auto UserOfLowerBits = [NarrowVTSize](SDNode *U) {
++      if (U->getOpcode() != ISD::SRL && U->getOpcode() != ISD::SRA) {
++        return true;
++      }
++      ConstantSDNode *UShiftAmtSrc = isConstOrConstSplat(U->getOperand(1));
++      if (!UShiftAmtSrc) {
++        return true;
++      }
++      unsigned UShiftAmt = UShiftAmtSrc->getZExtValue();
++      return UShiftAmt < NarrowVTSize;
++    };
++
++    // If the lower part of the MUL is also used and MUL_LOHI is supported
++    // do not introduce the MULH in favor of MUL_LOHI
++    unsigned MulLoHiOp = IsSignExt ? ISD::SMUL_LOHI : ISD::UMUL_LOHI;
++    if (!ShiftOperand.hasOneUse() &&
++        TLI.isOperationLegalOrCustom(MulLoHiOp, NarrowVT) &&
++        llvm::any_of(ShiftOperand->users(), UserOfLowerBits)) {
++      return SDValue();
++    }
++
++    if (LeftOp.getOpcode() != RightOp.getOpcode() ||
++        NarrowVT != RightOp.getOperand(0).getValueType()) {
++      if (!ShiftOperand.hasOneUse())
++        return SDValue();
++      bool RightFits =
++          IsSignExt ? DAG.ComputeMaxSignificantBits(RightOp) <= NarrowVTSize
++                    : DAG.computeKnownBits(RightOp).countMaxActiveBits() <=
++                          NarrowVTSize;
++      if (!RightFits)
++        return SDValue();
++      NeedsTruncRight = true;
++    }
++  } else {
++    if (TLI.isOperationLegalOrCustom(ISD::MULHU, TransformVT,
++                                     /*LegalOnly=*/LegalOperations) &&
++        DAG.computeKnownBits(LeftOp).countMaxActiveBits() <= NarrowVTSize &&
++        DAG.computeKnownBits(RightOp).countMaxActiveBits() <= NarrowVTSize) {
++      MulhOpcode = ISD::MULHU;
++    } else if (TLI.isOperationLegalOrCustom(ISD::MULHS, TransformVT,
++                                            /*LegalOnly=*/LegalOperations) &&
++               DAG.ComputeMaxSignificantBits(LeftOp) <= NarrowVTSize &&
++               DAG.ComputeMaxSignificantBits(RightOp) <= NarrowVTSize) {
++      MulhOpcode = ISD::MULHS;
++    } else {
++      return SDValue();
++    }
++    NeedsTruncLeft = true;
++    NeedsTruncRight = true;
++  }
++
++  SDValue MulhLeftOp = NeedsTruncLeft
++                           ? DAG.getNode(ISD::TRUNCATE, DL, NarrowVT, LeftOp)
++                           : LeftOp.getOperand(0);
++  SDValue MulhRightOp = NeedsTruncRight
++                            ? DAG.getNode(ISD::TRUNCATE, DL, NarrowVT, RightOp)
++                            : RightOp.getOperand(0);
+   SDValue Result =
+-      DAG.getNode(MulhOpcode, DL, NarrowVT, LeftOp.getOperand(0), MulhRightOp);
++      DAG.getNode(MulhOpcode, DL, NarrowVT, MulhLeftOp, MulhRightOp);
+   bool IsSigned = N->getOpcode() == ISD::SRA;
+   return DAG.getExtOrTrunc(IsSigned, Result, DL, WideVT);
+ }
+@@ -11718,7 +11757,8 @@ SDValue DAGCombiner::visitSRA(SDNode *N) {
+ 
+   // Try to transform this shift into a multiply-high if
+   // it matches the appropriate pattern detected in combineShiftToMULH.
+-  if (SDValue MULH = combineShiftToMULH(N, DL, DAG, TLI))
++  if (SDValue MULH =
++          combineShiftToMULH(N, DL, DAG, TLI, LegalTypes, LegalOperations))
+     return MULH;
+ 
+   // Attempt to convert a sra of a load into a narrower sign-extending load.
+@@ -12044,7 +12084,8 @@ SDValue DAGCombiner::visitSRL(SDNode *N) {
+ 
+   // Try to transform this shift into a multiply-high if
+   // it matches the appropriate pattern detected in combineShiftToMULH.
+-  if (SDValue MULH = combineShiftToMULH(N, DL, DAG, TLI))
++  if (SDValue MULH =
++          combineShiftToMULH(N, DL, DAG, TLI, LegalTypes, LegalOperations))
+     return MULH;
+ 
+   if (SDValue AVG = foldShiftToAvg(N, DL))
+diff --git a/llvm/test/CodeGen/RISCV/rvv/mulh-narrow-ext-zve32.ll b/llvm/test/CodeGen/RISCV/rvv/mulh-narrow-ext-zve32.ll
+new file mode 100644
+index 000000000..280cf7877
+--- /dev/null
++++ b/llvm/test/CodeGen/RISCV/rvv/mulh-narrow-ext-zve32.ll
+@@ -0,0 +1,204 @@
++; RUN: llc -mtriple=riscv32 -mattr=+m,+zve32x,+zvl128b -verify-machineinstrs < %s | FileCheck %s
++
++; Check that combineShiftToMULH forms vmulh.vv/vmulhu.vv on Zve32x when one or
++; both operands of a 64-bit widened multiply are narrower extends (such as
++; sext i16 -> i64 or zext i8 -> i64 from TOSA apply_scale).
++
++; CHECK-LABEL: mulhs_sext_i32_sext_i16:
++; CHECK-NOT:   {{^[[:space:]]+mulh}}
++; CHECK:       vmulh.vv
++; CHECK-NOT:   {{^[[:space:]]+mulh}}
++; CHECK:       ret
++define <4 x i32> @mulhs_sext_i32_sext_i16(<4 x i32> %a, <4 x i16> %b) {
++  %ea = sext <4 x i32> %a to <4 x i64>
++  %eb = sext <4 x i16> %b to <4 x i64>
++  %m = mul nsw <4 x i64> %ea, %eb
++  %s = lshr <4 x i64> %m, splat (i64 32)
++  %r = trunc <4 x i64> %s to <4 x i32>
++  ret <4 x i32> %r
++}
++
++; CHECK-LABEL: mulhs_zext_i8_sext_i32:
++; CHECK-NOT:   {{^[[:space:]]+mulh}}
++; CHECK:       vmulh.vv
++; CHECK-NOT:   {{^[[:space:]]+mulh}}
++; CHECK:       ret
++define <4 x i32> @mulhs_zext_i8_sext_i32(<4 x i8> %a, <4 x i32> %b) {
++  %ea = zext <4 x i8> %a to <4 x i64>
++  %eb = sext <4 x i32> %b to <4 x i64>
++  %m = mul nsw <4 x i64> %ea, %eb
++  %s = lshr <4 x i64> %m, splat (i64 32)
++  %r = trunc <4 x i64> %s to <4 x i32>
++  ret <4 x i32> %r
++}
++
++; CHECK-LABEL: mulhu_zext_i16_zext_i32:
++; CHECK-NOT:   {{^[[:space:]]+mulh}}
++; CHECK:       vmulhu.vv
++; CHECK-NOT:   {{^[[:space:]]+mulh}}
++; CHECK:       ret
++define <4 x i32> @mulhu_zext_i16_zext_i32(<4 x i16> %a, <4 x i32> %b) {
++  %ea = zext <4 x i16> %a to <4 x i64>
++  %eb = zext <4 x i32> %b to <4 x i64>
++  %m = mul nuw <4 x i64> %ea, %eb
++  %s = lshr <4 x i64> %m, splat (i64 32)
++  %r = trunc <4 x i64> %s to <4 x i32>
++  ret <4 x i32> %r
++}
++
++; CHECK-LABEL: mulhu_zext_i32_zext_i16:
++; CHECK-NOT:   {{^[[:space:]]+mulh}}
++; CHECK:       vmulhu.vv
++; CHECK-NOT:   {{^[[:space:]]+mulh}}
++; CHECK:       ret
++define <4 x i32> @mulhu_zext_i32_zext_i16(<4 x i32> %a, <4 x i16> %b) {
++  %ea = zext <4 x i32> %a to <4 x i64>
++  %eb = zext <4 x i16> %b to <4 x i64>
++  %m = mul nuw <4 x i64> %ea, %eb
++  %s = lshr <4 x i64> %m, splat (i64 32)
++  %r = trunc <4 x i64> %s to <4 x i32>
++  ret <4 x i32> %r
++}
++
++; Both operands narrower than half-width: mixed zext i8 * sext i16 -> vmulh.vv.
++; CHECK-LABEL: mulhs_zext_i8_sext_i16:
++; CHECK-NOT:   {{^[[:space:]]+mulh}}
++; CHECK:       vmulh.vv
++; CHECK-NOT:   {{^[[:space:]]+mulh}}
++; CHECK:       ret
++define <4 x i32> @mulhs_zext_i8_sext_i16(<4 x i8> %a, <4 x i16> %b) {
++  %ea = zext <4 x i8> %a to <4 x i64>
++  %eb = sext <4 x i16> %b to <4 x i64>
++  %m = mul nsw <4 x i64> %ea, %eb
++  %s = lshr <4 x i64> %m, splat (i64 32)
++  %r = trunc <4 x i64> %s to <4 x i32>
++  ret <4 x i32> %r
++}
++
++; Both operands narrower than half-width: sext i16 * sext i16 -> vmulh.vv.
++; CHECK-LABEL: mulhs_sext_i16_sext_i16:
++; CHECK-NOT:   {{^[[:space:]]+mulh}}
++; CHECK:       vmulh.vv
++; CHECK-NOT:   {{^[[:space:]]+mulh}}
++; CHECK:       ret
++define <4 x i32> @mulhs_sext_i16_sext_i16(<4 x i16> %a, <4 x i16> %b) {
++  %ea = sext <4 x i16> %a to <4 x i64>
++  %eb = sext <4 x i16> %b to <4 x i64>
++  %m = mul nsw <4 x i64> %ea, %eb
++  %s = lshr <4 x i64> %m, splat (i64 32)
++  %r = trunc <4 x i64> %s to <4 x i32>
++  ret <4 x i32> %r
++}
++
++; Both operands narrower than half-width: zext i24 * zext i24 -> vmulhu.vv.
++; CHECK-LABEL: mulhu_zext_i24_zext_i24:
++; CHECK-NOT:   {{^[[:space:]]+mulh}}
++; CHECK:       vmulhu.vv
++; CHECK-NOT:   {{^[[:space:]]+mulh}}
++; CHECK:       ret
++define <4 x i32> @mulhu_zext_i24_zext_i24(<4 x i24> %a, <4 x i24> %b) {
++  %ea = zext <4 x i24> %a to <4 x i64>
++  %eb = zext <4 x i24> %b to <4 x i64>
++  %m = mul nuw <4 x i64> %ea, %eb
++  %s = lshr <4 x i64> %m, splat (i64 32)
++  %r = trunc <4 x i64> %s to <4 x i32>
++  ret <4 x i32> %r
++}
++
++; Both operands narrower than half-width: non-power-of-two sext i24 * sext i24.
++; CHECK-LABEL: mulhs_sext_i24_sext_i24:
++; CHECK-NOT:   {{^[[:space:]]+mulh}}
++; CHECK:       vmulh.vv
++; CHECK-NOT:   {{^[[:space:]]+mulh}}
++; CHECK:       ret
++define <4 x i32> @mulhs_sext_i24_sext_i24(<4 x i24> %a, <4 x i24> %b) {
++  %ea = sext <4 x i24> %a to <4 x i64>
++  %eb = sext <4 x i24> %b to <4 x i64>
++  %m = mul nsw <4 x i64> %ea, %eb
++  %s = lshr <4 x i64> %m, splat (i64 32)
++  %r = trunc <4 x i64> %s to <4 x i32>
++  ret <4 x i32> %r
++}
++
++; Narrow unsigned extend multiplied by a 32-bit unsigned constant (2^31 + 1,
++; 32 active bits / 33 signed bits) -> vmulhu only.
++; CHECK-LABEL: mulhu_zext_i16_const_u32:
++; CHECK-NOT:   {{^[[:space:]]+mulh}}
++; CHECK:       vmulhu.
++; CHECK-NOT:   {{^[[:space:]]+mulh}}
++; CHECK:       ret
++define <4 x i32> @mulhu_zext_i16_const_u32(<4 x i16> %a) {
++  %ea = zext <4 x i16> %a to <4 x i64>
++  %m = mul nuw <4 x i64> %ea, splat (i64 2147483649)
++  %s = lshr <4 x i64> %m, splat (i64 32)
++  %r = trunc <4 x i64> %s to <4 x i32>
++  ret <4 x i32> %r
++}
++
++; Negative soundness test: zext i32 * sext i16 cannot use unsigned mulhu
++; because a negative i16 sign-extends to 64 active bits (> 32).
++; CHECK-LABEL: no_mulh_zext_i32_sext_i16:
++; CHECK-NOT:   vmulh
++; CHECK:       ret
++define <4 x i32> @no_mulh_zext_i32_sext_i16(<4 x i32> %a, <4 x i16> %b) {
++  %ea = zext <4 x i32> %a to <4 x i64>
++  %eb = sext <4 x i16> %b to <4 x i64>
++  %m = mul <4 x i64> %ea, %eb
++  %s = lshr <4 x i64> %m, splat (i64 32)
++  %r = trunc <4 x i64> %s to <4 x i32>
++  ret <4 x i32> %r
++}
++
++; Negative soundness test: sext i32 * zext i32 cannot use signed mulhs
++; because zext i32 needs 33 significant signed bits (> 32).
++; CHECK-LABEL: no_mulh_sext_i32_zext_i32:
++; CHECK-NOT:   vmulh
++; CHECK:       ret
++define <4 x i32> @no_mulh_sext_i32_zext_i32(<4 x i32> %a, <4 x i32> %b) {
++  %ea = sext <4 x i32> %a to <4 x i64>
++  %eb = zext <4 x i32> %b to <4 x i64>
++  %m = mul <4 x i64> %ea, %eb
++  %s = lshr <4 x i64> %m, splat (i64 32)
++  %r = trunc <4 x i64> %s to <4 x i32>
++  ret <4 x i32> %r
++}
++
++; Negative soundness test: sext i16 * 32-bit unsigned constant (2^31 + 1)
++; cannot use MULHU (sext i16 has 64 active bits) or MULHS (2^31 + 1 needs
++; 33 signed bits).
++; CHECK-LABEL: no_mulh_sext_i16_const_u32:
++; CHECK-NOT:   vmulh
++; CHECK:       ret
++define <4 x i32> @no_mulh_sext_i16_const_u32(<4 x i16> %a) {
++  %ea = sext <4 x i16> %a to <4 x i64>
++  %m = mul <4 x i64> %ea, splat (i64 2147483649)
++  %s = lshr <4 x i64> %m, splat (i64 32)
++  %r = trunc <4 x i64> %s to <4 x i32>
++  ret <4 x i32> %r
++}
++
++; Negative soundness test: narrower extend paired with unbounded i64 cannot
++; form 32-bit MULH.
++; CHECK-LABEL: no_mulh_sext_i16_unbounded_i64:
++; CHECK-NOT:   vmulh
++; CHECK:       ret
++define <4 x i32> @no_mulh_sext_i16_unbounded_i64(<4 x i16> %a, <4 x i64> %b) {
++  %ea = sext <4 x i16> %a to <4 x i64>
++  %m = mul <4 x i64> %ea, %b
++  %s = lshr <4 x i64> %m, splat (i64 32)
++  %r = trunc <4 x i64> %s to <4 x i32>
++  ret <4 x i32> %r
++}
++
++; Negative soundness test: narrower extend paired with a non-power-of-two
++; 33-bit constant (0x155555555) cannot fit in 32-bit MULHU or MULHS.
++; CHECK-LABEL: no_mulh_zext_i16_const_i33:
++; CHECK-NOT:   vmulh
++; CHECK:       ret
++define <4 x i32> @no_mulh_zext_i16_const_i33(<4 x i16> %a) {
++  %ea = zext <4 x i16> %a to <4 x i64>
++  %m = mul <4 x i64> %ea, splat (i64 5726623061)
++  %s = lshr <4 x i64> %m, splat (i64 32)
++  %r = trunc <4 x i64> %s to <4 x i32>
++  ret <4 x i32> %r
++}
+diff --git a/llvm/test/CodeGen/X86/pmulh.ll b/llvm/test/CodeGen/X86/pmulh.ll
+index bd2f689a7..2b4435a4b 100644
+--- a/llvm/test/CodeGen/X86/pmulh.ll
++++ b/llvm/test/CodeGen/X86/pmulh.ll
+@@ -2905,133 +2905,91 @@ define <8 x i16> @test_pmulhw_shift_v8i16_i64(<8 x i16> %a, <8 x i16> %b) {
+ define <8 x i16> @test_pmulhw_shift_v8i16_i64_32(<8 x i16> %a, <8 x i16> %b) {
+ ; SSE2-LABEL: test_pmulhw_shift_v8i16_i64_32:
+ ; SSE2:       # %bb.0:
+-; SSE2-NEXT:    punpckhwd {{.*#+}} xmm6 = xmm6[4],xmm0[4],xmm6[5],xmm0[5],xmm6[6],xmm0[6],xmm6[7],xmm0[7]
+-; SSE2-NEXT:    psrad $16, %xmm6
++; SSE2-NEXT:    movdqa %xmm0, %xmm2
++; SSE2-NEXT:    punpcklwd {{.*#+}} xmm4 = xmm4[0],xmm1[0],xmm4[1],xmm1[1],xmm4[2],xmm1[2],xmm4[3],xmm1[3]
++; SSE2-NEXT:    psrad $16, %xmm4
+ ; SSE2-NEXT:    pxor %xmm3, %xmm3
+-; SSE2-NEXT:    pxor %xmm2, %xmm2
+-; SSE2-NEXT:    pcmpgtd %xmm6, %xmm2
+-; SSE2-NEXT:    movdqa %xmm6, %xmm5
+-; SSE2-NEXT:    punpckldq {{.*#+}} xmm5 = xmm5[0],xmm2[0],xmm5[1],xmm2[1]
+-; SSE2-NEXT:    punpckhdq {{.*#+}} xmm6 = xmm6[2],xmm2[2],xmm6[3],xmm2[3]
+-; SSE2-NEXT:    punpcklwd {{.*#+}} xmm11 = xmm11[0],xmm0[0],xmm11[1],xmm0[1],xmm11[2],xmm0[2],xmm11[3],xmm0[3]
+-; SSE2-NEXT:    psrad $16, %xmm11
+-; SSE2-NEXT:    pxor %xmm9, %xmm9
+-; SSE2-NEXT:    pcmpgtd %xmm11, %xmm9
+-; SSE2-NEXT:    movdqa %xmm11, %xmm10
+-; SSE2-NEXT:    punpckldq {{.*#+}} xmm10 = xmm10[0],xmm9[0],xmm10[1],xmm9[1]
+-; SSE2-NEXT:    punpckhdq {{.*#+}} xmm11 = xmm11[2],xmm9[2],xmm11[3],xmm9[3]
+-; SSE2-NEXT:    punpckhwd {{.*#+}} xmm8 = xmm8[4],xmm1[4],xmm8[5],xmm1[5],xmm8[6],xmm1[6],xmm8[7],xmm1[7]
+-; SSE2-NEXT:    psrad $16, %xmm8
+-; SSE2-NEXT:    pxor %xmm4, %xmm4
+-; SSE2-NEXT:    pcmpgtd %xmm8, %xmm4
+-; SSE2-NEXT:    movdqa %xmm8, %xmm7
+-; SSE2-NEXT:    punpckldq {{.*#+}} xmm7 = xmm7[0],xmm4[0],xmm7[1],xmm4[1]
+-; SSE2-NEXT:    punpckhdq {{.*#+}} xmm8 = xmm8[2],xmm4[2],xmm8[3],xmm4[3]
+-; SSE2-NEXT:    punpcklwd {{.*#+}} xmm13 = xmm13[0],xmm1[0],xmm13[1],xmm1[1],xmm13[2],xmm1[2],xmm13[3],xmm1[3]
+-; SSE2-NEXT:    psrad $16, %xmm13
+ ; SSE2-NEXT:    pxor %xmm0, %xmm0
+-; SSE2-NEXT:    pcmpgtd %xmm13, %xmm0
+-; SSE2-NEXT:    movdqa %xmm13, %xmm1
+-; SSE2-NEXT:    punpckldq {{.*#+}} xmm1 = xmm1[0],xmm0[0],xmm1[1],xmm0[1]
+-; SSE2-NEXT:    punpckhdq {{.*#+}} xmm13 = xmm13[2],xmm0[2],xmm13[3],xmm0[3]
+-; SSE2-NEXT:    movdqa %xmm0, %xmm12
+-; SSE2-NEXT:    punpckhdq {{.*#+}} xmm12 = xmm12[2],xmm3[2],xmm12[3],xmm3[3]
+-; SSE2-NEXT:    pmuludq %xmm11, %xmm12
+-; SSE2-NEXT:    pmuludq %xmm13, %xmm11
+-; SSE2-NEXT:    movdqa %xmm9, %xmm14
+-; SSE2-NEXT:    punpckhdq {{.*#+}} xmm14 = xmm14[2],xmm3[2],xmm14[3],xmm3[3]
+-; SSE2-NEXT:    pmuludq %xmm13, %xmm14
+-; SSE2-NEXT:    paddq %xmm14, %xmm12
+-; SSE2-NEXT:    psllq $32, %xmm12
+-; SSE2-NEXT:    paddq %xmm11, %xmm12
+-; SSE2-NEXT:    punpckldq {{.*#+}} xmm0 = xmm0[0],xmm3[0],xmm0[1],xmm3[1]
+-; SSE2-NEXT:    pmuludq %xmm10, %xmm0
+-; SSE2-NEXT:    pmuludq %xmm1, %xmm10
+-; SSE2-NEXT:    punpckldq {{.*#+}} xmm9 = xmm9[0],xmm3[0],xmm9[1],xmm3[1]
+-; SSE2-NEXT:    pmuludq %xmm1, %xmm9
+-; SSE2-NEXT:    paddq %xmm9, %xmm0
+-; SSE2-NEXT:    psllq $32, %xmm0
+-; SSE2-NEXT:    paddq %xmm10, %xmm0
+-; SSE2-NEXT:    shufps {{.*#+}} xmm0 = xmm0[1,3],xmm12[1,3]
+-; SSE2-NEXT:    movdqa %xmm4, %xmm1
+-; SSE2-NEXT:    punpckhdq {{.*#+}} xmm1 = xmm1[2],xmm3[2],xmm1[3],xmm3[3]
+-; SSE2-NEXT:    pmuludq %xmm6, %xmm1
+-; SSE2-NEXT:    pmuludq %xmm8, %xmm6
+-; SSE2-NEXT:    movdqa %xmm2, %xmm9
+-; SSE2-NEXT:    punpckhdq {{.*#+}} xmm9 = xmm9[2],xmm3[2],xmm9[3],xmm3[3]
+-; SSE2-NEXT:    pmuludq %xmm8, %xmm9
+-; SSE2-NEXT:    paddq %xmm9, %xmm1
+-; SSE2-NEXT:    psllq $32, %xmm1
+-; SSE2-NEXT:    paddq %xmm6, %xmm1
+-; SSE2-NEXT:    punpckldq {{.*#+}} xmm4 = xmm4[0],xmm3[0],xmm4[1],xmm3[1]
+-; SSE2-NEXT:    pmuludq %xmm5, %xmm4
+-; SSE2-NEXT:    pmuludq %xmm7, %xmm5
+-; SSE2-NEXT:    punpckldq {{.*#+}} xmm2 = xmm2[0],xmm3[0],xmm2[1],xmm3[1]
+-; SSE2-NEXT:    pmuludq %xmm7, %xmm2
+-; SSE2-NEXT:    paddq %xmm2, %xmm4
+-; SSE2-NEXT:    psllq $32, %xmm4
+-; SSE2-NEXT:    paddq %xmm5, %xmm4
+-; SSE2-NEXT:    shufps {{.*#+}} xmm4 = xmm4[1,3],xmm1[1,3]
+-; SSE2-NEXT:    pslld $16, %xmm4
+-; SSE2-NEXT:    psrad $16, %xmm4
++; SSE2-NEXT:    pcmpgtd %xmm4, %xmm0
++; SSE2-NEXT:    punpcklwd {{.*#+}} xmm5 = xmm5[0],xmm2[0],xmm5[1],xmm2[1],xmm5[2],xmm2[2],xmm5[3],xmm2[3]
++; SSE2-NEXT:    psrad $16, %xmm5
++; SSE2-NEXT:    pand %xmm5, %xmm0
++; SSE2-NEXT:    pxor %xmm6, %xmm6
++; SSE2-NEXT:    pcmpgtd %xmm5, %xmm6
++; SSE2-NEXT:    pand %xmm4, %xmm6
++; SSE2-NEXT:    paddd %xmm0, %xmm6
++; SSE2-NEXT:    pshufd {{.*#+}} xmm7 = xmm5[1,1,3,3]
++; SSE2-NEXT:    pmuludq %xmm4, %xmm5
++; SSE2-NEXT:    pshufd {{.*#+}} xmm0 = xmm5[1,3,2,3]
++; SSE2-NEXT:    pshufd {{.*#+}} xmm4 = xmm4[1,1,3,3]
++; SSE2-NEXT:    pmuludq %xmm7, %xmm4
++; SSE2-NEXT:    pshufd {{.*#+}} xmm4 = xmm4[1,3,2,3]
++; SSE2-NEXT:    punpckldq {{.*#+}} xmm0 = xmm0[0],xmm4[0],xmm0[1],xmm4[1]
++; SSE2-NEXT:    psubd %xmm6, %xmm0
++; SSE2-NEXT:    punpckhwd {{.*#+}} xmm1 = xmm1[4,4,5,5,6,6,7,7]
++; SSE2-NEXT:    psrad $16, %xmm1
++; SSE2-NEXT:    pxor %xmm4, %xmm4
++; SSE2-NEXT:    pcmpgtd %xmm1, %xmm4
++; SSE2-NEXT:    punpckhwd {{.*#+}} xmm2 = xmm2[4,4,5,5,6,6,7,7]
++; SSE2-NEXT:    psrad $16, %xmm2
++; SSE2-NEXT:    pand %xmm2, %xmm4
++; SSE2-NEXT:    pcmpgtd %xmm2, %xmm3
++; SSE2-NEXT:    pand %xmm1, %xmm3
++; SSE2-NEXT:    paddd %xmm4, %xmm3
++; SSE2-NEXT:    pshufd {{.*#+}} xmm4 = xmm2[1,1,3,3]
++; SSE2-NEXT:    pmuludq %xmm1, %xmm2
++; SSE2-NEXT:    pshufd {{.*#+}} xmm2 = xmm2[1,3,2,3]
++; SSE2-NEXT:    pshufd {{.*#+}} xmm1 = xmm1[1,1,3,3]
++; SSE2-NEXT:    pmuludq %xmm4, %xmm1
++; SSE2-NEXT:    pshufd {{.*#+}} xmm1 = xmm1[1,3,2,3]
++; SSE2-NEXT:    punpckldq {{.*#+}} xmm2 = xmm2[0],xmm1[0],xmm2[1],xmm1[1]
++; SSE2-NEXT:    psubd %xmm3, %xmm2
++; SSE2-NEXT:    pslld $16, %xmm2
++; SSE2-NEXT:    psrad $16, %xmm2
+ ; SSE2-NEXT:    pslld $16, %xmm0
+ ; SSE2-NEXT:    psrad $16, %xmm0
+-; SSE2-NEXT:    packssdw %xmm4, %xmm0
++; SSE2-NEXT:    packssdw %xmm2, %xmm0
+ ; SSE2-NEXT:    retq
+ ;
+ ; SSE41-LABEL: test_pmulhw_shift_v8i16_i64_32:
+ ; SSE41:       # %bb.0:
+-; SSE41-NEXT:    pshufd {{.*#+}} xmm2 = xmm0[1,1,1,1]
+-; SSE41-NEXT:    pmovsxwq %xmm2, %xmm3
+-; SSE41-NEXT:    pmovsxwq %xmm0, %xmm4
+-; SSE41-NEXT:    pshufd {{.*#+}} xmm2 = xmm0[2,3,2,3]
+-; SSE41-NEXT:    pmovsxwq %xmm2, %xmm5
+-; SSE41-NEXT:    pshufd {{.*#+}} xmm0 = xmm0[3,3,3,3]
+-; SSE41-NEXT:    pmovsxwq %xmm0, %xmm6
+-; SSE41-NEXT:    pshufd {{.*#+}} xmm0 = xmm1[1,1,1,1]
+-; SSE41-NEXT:    pmovsxwq %xmm0, %xmm2
+-; SSE41-NEXT:    pmuldq %xmm3, %xmm2
+-; SSE41-NEXT:    pmovsxwq %xmm1, %xmm0
+-; SSE41-NEXT:    pmuldq %xmm4, %xmm0
+-; SSE41-NEXT:    pshufd {{.*#+}} xmm3 = xmm1[2,3,2,3]
+-; SSE41-NEXT:    pmovsxwq %xmm3, %xmm3
+-; SSE41-NEXT:    pmuldq %xmm5, %xmm3
+-; SSE41-NEXT:    pshufd {{.*#+}} xmm1 = xmm1[3,3,3,3]
+-; SSE41-NEXT:    pmovsxwq %xmm1, %xmm1
+-; SSE41-NEXT:    pmuldq %xmm6, %xmm1
+-; SSE41-NEXT:    psrlq $32, %xmm2
+-; SSE41-NEXT:    psrlq $32, %xmm0
+-; SSE41-NEXT:    psrlq $32, %xmm3
+-; SSE41-NEXT:    psrlq $32, %xmm1
+-; SSE41-NEXT:    pxor %xmm4, %xmm4
+-; SSE41-NEXT:    pblendw {{.*#+}} xmm1 = xmm1[0],xmm4[1,2,3],xmm1[4],xmm4[5,6,7]
+-; SSE41-NEXT:    pblendw {{.*#+}} xmm3 = xmm3[0],xmm4[1,2,3],xmm3[4],xmm4[5,6,7]
+-; SSE41-NEXT:    packusdw %xmm1, %xmm3
+-; SSE41-NEXT:    pblendw {{.*#+}} xmm0 = xmm0[0],xmm4[1,2,3],xmm0[4],xmm4[5,6,7]
+-; SSE41-NEXT:    pblendw {{.*#+}} xmm2 = xmm2[0],xmm4[1,2,3],xmm2[4],xmm4[5,6,7]
++; SSE41-NEXT:    pshufd {{.*#+}} xmm2 = xmm1[2,3,2,3]
++; SSE41-NEXT:    pmovsxwd %xmm2, %xmm2
++; SSE41-NEXT:    pshufd {{.*#+}} xmm3 = xmm2[1,1,3,3]
++; SSE41-NEXT:    pshufd {{.*#+}} xmm4 = xmm0[2,3,2,3]
++; SSE41-NEXT:    pmovsxwd %xmm4, %xmm4
++; SSE41-NEXT:    pshufd {{.*#+}} xmm5 = xmm4[1,1,3,3]
++; SSE41-NEXT:    pmuldq %xmm3, %xmm5
++; SSE41-NEXT:    pmuldq %xmm2, %xmm4
++; SSE41-NEXT:    pshufd {{.*#+}} xmm2 = xmm4[1,1,3,3]
++; SSE41-NEXT:    pblendw {{.*#+}} xmm2 = xmm2[0,1],xmm5[2,3],xmm2[4,5],xmm5[6,7]
++; SSE41-NEXT:    pmovsxwd %xmm1, %xmm1
++; SSE41-NEXT:    pshufd {{.*#+}} xmm3 = xmm1[1,1,3,3]
++; SSE41-NEXT:    pmovsxwd %xmm0, %xmm0
++; SSE41-NEXT:    pshufd {{.*#+}} xmm4 = xmm0[1,1,3,3]
++; SSE41-NEXT:    pmuldq %xmm3, %xmm4
++; SSE41-NEXT:    pmuldq %xmm1, %xmm0
++; SSE41-NEXT:    pshufd {{.*#+}} xmm0 = xmm0[1,1,3,3]
++; SSE41-NEXT:    pblendw {{.*#+}} xmm0 = xmm0[0,1],xmm4[2,3],xmm0[4,5],xmm4[6,7]
++; SSE41-NEXT:    pxor %xmm1, %xmm1
++; SSE41-NEXT:    pblendw {{.*#+}} xmm0 = xmm0[0],xmm1[1],xmm0[2],xmm1[3],xmm0[4],xmm1[5],xmm0[6],xmm1[7]
++; SSE41-NEXT:    pblendw {{.*#+}} xmm2 = xmm2[0],xmm1[1],xmm2[2],xmm1[3],xmm2[4],xmm1[5],xmm2[6],xmm1[7]
+ ; SSE41-NEXT:    packusdw %xmm2, %xmm0
+-; SSE41-NEXT:    packusdw %xmm3, %xmm0
+ ; SSE41-NEXT:    retq
+ ;
+ ; AVX2-LABEL: test_pmulhw_shift_v8i16_i64_32:
+ ; AVX2:       # %bb.0:
+-; AVX2-NEXT:    vpshufd {{.*#+}} xmm2 = xmm0[2,3,2,3]
+-; AVX2-NEXT:    vpmovsxwq %xmm2, %ymm2
+-; AVX2-NEXT:    vpmovsxwq %xmm0, %ymm0
+-; AVX2-NEXT:    vpshufd {{.*#+}} xmm3 = xmm1[2,3,2,3]
+-; AVX2-NEXT:    vpmovsxwq %xmm3, %ymm3
+-; AVX2-NEXT:    vpmuldq %ymm3, %ymm2, %ymm2
+-; AVX2-NEXT:    vpmovsxwq %xmm1, %ymm1
++; AVX2-NEXT:    vpmovsxwd %xmm1, %ymm1
++; AVX2-NEXT:    vpshufd {{.*#+}} ymm2 = ymm1[1,1,3,3,5,5,7,7]
++; AVX2-NEXT:    vpmovsxwd %xmm0, %ymm0
++; AVX2-NEXT:    vpshufd {{.*#+}} ymm3 = ymm0[1,1,3,3,5,5,7,7]
++; AVX2-NEXT:    vpmuldq %ymm2, %ymm3, %ymm2
+ ; AVX2-NEXT:    vpmuldq %ymm1, %ymm0, %ymm0
+-; AVX2-NEXT:    vpsrlq $32, %ymm2, %ymm1
+-; AVX2-NEXT:    vpsrlq $32, %ymm0, %ymm0
+-; AVX2-NEXT:    vpxor %xmm2, %xmm2, %xmm2
+-; AVX2-NEXT:    vpblendw {{.*#+}} ymm0 = ymm0[0],ymm2[1,2,3],ymm0[4],ymm2[5,6,7],ymm0[8],ymm2[9,10,11],ymm0[12],ymm2[13,14,15]
+-; AVX2-NEXT:    vpblendw {{.*#+}} ymm1 = ymm1[0],ymm2[1,2,3],ymm1[4],ymm2[5,6,7],ymm1[8],ymm2[9,10,11],ymm1[12],ymm2[13,14,15]
+-; AVX2-NEXT:    vpackusdw %ymm1, %ymm0, %ymm0
+-; AVX2-NEXT:    vextracti128 $1, %ymm0, %xmm1
+-; AVX2-NEXT:    vpackusdw %xmm1, %xmm0, %xmm0
+-; AVX2-NEXT:    vpshufd {{.*#+}} xmm0 = xmm0[0,2,1,3]
++; AVX2-NEXT:    vpshufd {{.*#+}} ymm0 = ymm0[1,1,3,3,5,5,7,7]
++; AVX2-NEXT:    vpblendd {{.*#+}} ymm0 = ymm0[0],ymm2[1],ymm0[2],ymm2[3],ymm0[4],ymm2[5],ymm0[6],ymm2[7]
++; AVX2-NEXT:    vpshufb {{.*#+}} ymm0 = ymm0[0,1,4,5,8,9,12,13,u,u,u,u,u,u,u,u,16,17,20,21,24,25,28,29,u,u,u,u,u,u,u,u]
++; AVX2-NEXT:    vpermq {{.*#+}} ymm0 = ymm0[0,2,2,3]
++; AVX2-NEXT:    # kill: def $xmm0 killed $xmm0 killed $ymm0
+ ; AVX2-NEXT:    vzeroupper
+ ; AVX2-NEXT:    retq
+ ;
+-- 
+2.56.1.987.g2ec0ab4260-goog
+

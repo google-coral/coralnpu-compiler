@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CoralNPU Compiler Team <coralnpu@google.com>
+Date: Tue, 24 Nov 2026 23:30:00 -0800
+Subject: [PATCH] [TOSA] Preserve tosa.apply_scale through TOSA input
+ conversion
+
+Keep tosa.apply_scale intact (includeApplyRescale = false) in
+buildTOSAInputConversionPassPipeline so target backends (LLVMCPU,
+SPIRV, VMVX, and LLVMGPU) select their own lowering
+(e.g., 32-bit RVV vmulh on RISC-V Zve32* vs 64-bit elsewhere).
+
+Upstream-status: Pending upstream (tracked by iree-org/iree#25339).
+---
+ compiler/plugins/input/TOSA/InputConversion/Passes.cpp     | 7 +++----
+ .../TOSA/InputConversion/test/apply_scale_lowering.mlir    | 7 ++++---
+ 2 files changed, 7 insertions(+), 7 deletions(-)
+
+diff --git a/compiler/plugins/input/TOSA/InputConversion/Passes.cpp b/compiler/plugins/input/TOSA/InputConversion/Passes.cpp
+index b9ecfa88f..85ce7e70d 100644
+--- a/compiler/plugins/input/TOSA/InputConversion/Passes.cpp
++++ b/compiler/plugins/input/TOSA/InputConversion/Passes.cpp
+@@ -72,10 +72,9 @@ void buildTOSAInputConversionPassPipeline(OpPassManager &passManager) {
+       iree_compiler::createConverti48Toi64Pass());
+ 
+   // Sometimes we generate more TOSA operations during the lowering to linalg.
+-  TosaToArithPassOptions tosaToArithPassOptions;
+-  tosaToArithPassOptions.includeApplyRescale = true;
+-  passManager.addNestedPass<func::FuncOp>(
+-      createTosaToArithPass(tosaToArithPassOptions));
++  // Keep tosa.apply_scale intact (includeApplyRescale = false) so target
++  // backends can select their own lowering (e.g., 32-bit vs 64-bit in LLVMCPU).
++  passManager.addNestedPass<func::FuncOp>(createTosaToArithPass());
+   passManager.addNestedPass<func::FuncOp>(createTosaToTensorPass());
+ 
+   passManager.addNestedPass<func::FuncOp>(
+diff --git a/compiler/plugins/input/TOSA/InputConversion/test/apply_scale_lowering.mlir b/compiler/plugins/input/TOSA/InputConversion/test/apply_scale_lowering.mlir
+index 7709c24a4..611b07359 100644
+--- a/compiler/plugins/input/TOSA/InputConversion/test/apply_scale_lowering.mlir
++++ b/compiler/plugins/input/TOSA/InputConversion/test/apply_scale_lowering.mlir
+@@ -1,12 +1,13 @@
+ // RUN: iree-compile --compile-to=input --split-input-file %s | FileCheck %s
+ 
+ // Make sure that tosa.apply_scale operations generated during TOSA to
+-// linalg lowering, are properly lowered during TOSA to arith lowering
++// linalg lowering are preserved through input conversion so target backends
++// can select their own lowering.
+ 
+ // tosa.mul with a non-zero integer shift lowers through tosa.apply_scale
+ //
+ // CHECK-LABEL: util.func public @shifted_mul
+-// CHECK-NOT: tosa.apply_scale
++// CHECK: tosa.apply_scale
+ // CHECK: return
+ func.func @shifted_mul(%arg0: tensor<4xi32>, %arg1: tensor<4xi32>) -> tensor<4xi32> {
+   %shift = "tosa.const"() {values = dense<1> : tensor<1xi8>} : () -> tensor<1xi8>
+@@ -19,7 +20,7 @@ func.func @shifted_mul(%arg0: tensor<4xi32>, %arg1: tensor<4xi32>) -> tensor<4xi
+ // Quantized tosa.avg_pool2d also lowers through tosa.apply_scale
+ //
+ // CHECK-LABEL: util.func public @quantized_avg_pool
+-// CHECK-NOT: tosa.apply_scale
++// CHECK: tosa.apply_scale
+ // CHECK: return
+ func.func @quantized_avg_pool(%arg0: tensor<1x2x4x1xi8>) -> tensor<1x1x3x1xi8> {
+   %input_zp = "tosa.const"() {values = dense<0> : tensor<1xi8>} : () -> tensor<1xi8>
+-- 
+2.56.1.987.g2ec0ab4260-goog
+

@@ -1,0 +1,223 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CoralNPU Compiler Team <coralnpu@google.com>
+Date: Wed, 25 Nov 2026 09:55:00 -0800
+Subject: [PATCH] [LLVMGPU] Lower tosa.apply_scale in ConvertToROCDL and
+ ConvertToNVVM
+
+Add tosa::populateTosaRescaleToArithConversionPatterns (matching LLVMCPU
+and VMVX) and mark tosa::ApplyScaleOp illegal in ConvertToROCDL and
+ConvertToNVVM, along with arith::ArithDialect in getDependentDialects,
+so LLVMGPU backends lower preserved tosa.apply_scale ops to LLVM IR.
+
+Upstream-status: Pending upstream (tracked by iree-org/iree#25339).
+---
+ .../iree/compiler/Codegen/LLVMGPU/BUILD.bazel |  2 +
+ .../compiler/Codegen/LLVMGPU/CMakeLists.txt   |  2 +
+ .../Codegen/LLVMGPU/ConvertToNVVM.cpp         | 11 +++--
+ .../Codegen/LLVMGPU/ConvertToROCDL.cpp        | 10 +++--
+ .../compiler/Codegen/LLVMGPU/test/BUILD.bazel |  1 +
+ .../Codegen/LLVMGPU/test/CMakeLists.txt       |  1 +
+ .../LLVMGPU/test/apply_scale_lowering.mlir    | 41 +++++++++++++++++++
+ 7 files changed, 62 insertions(+), 6 deletions(-)
+ create mode 100644 compiler/src/iree/compiler/Codegen/LLVMGPU/test/apply_scale_lowering.mlir
+
+diff --git a/compiler/src/iree/compiler/Codegen/LLVMGPU/BUILD.bazel b/compiler/src/iree/compiler/Codegen/LLVMGPU/BUILD.bazel
+index dc6a9d4f8..6811aeed4 100644
+--- a/compiler/src/iree/compiler/Codegen/LLVMGPU/BUILD.bazel
++++ b/compiler/src/iree/compiler/Codegen/LLVMGPU/BUILD.bazel
+@@ -254,6 +254,8 @@ iree_compiler_cc_library(
+         "@llvm-project//mlir:Support",
+         "@llvm-project//mlir:TensorDialect",
+         "@llvm-project//mlir:TensorTransforms",
++        "@llvm-project//mlir:TosaDialect",
++        "@llvm-project//mlir:TosaToArith",
+         "@llvm-project//mlir:TransformDialect",
+         "@llvm-project//mlir:TransformUtils",
+         "@llvm-project//mlir:Transforms",
+diff --git a/compiler/src/iree/compiler/Codegen/LLVMGPU/CMakeLists.txt b/compiler/src/iree/compiler/Codegen/LLVMGPU/CMakeLists.txt
+index a38916616..f90e8203f 100644
+--- a/compiler/src/iree/compiler/Codegen/LLVMGPU/CMakeLists.txt
++++ b/compiler/src/iree/compiler/Codegen/LLVMGPU/CMakeLists.txt
+@@ -189,6 +189,8 @@ iree_cc_library(
+     MLIRSupport
+     MLIRTensorDialect
+     MLIRTensorTransforms
++    MLIRTosaDialect
++    MLIRTosaToArith
+     MLIRTransformDialect
+     MLIRTransformUtils
+     MLIRTransforms
+diff --git a/compiler/src/iree/compiler/Codegen/LLVMGPU/ConvertToNVVM.cpp b/compiler/src/iree/compiler/Codegen/LLVMGPU/ConvertToNVVM.cpp
+index 6ccd0f665..1c72bccbe 100644
+--- a/compiler/src/iree/compiler/Codegen/LLVMGPU/ConvertToNVVM.cpp
++++ b/compiler/src/iree/compiler/Codegen/LLVMGPU/ConvertToNVVM.cpp
+@@ -23,14 +23,17 @@
+ #include "mlir/Conversion/MemRefToLLVM/MemRefToLLVM.h"
+ #include "mlir/Conversion/NVGPUToNVVM/NVGPUToNVVM.h"
+ #include "mlir/Conversion/NVVMToLLVM/NVVMToLLVM.h"
++#include "mlir/Conversion/TosaToArith/TosaToArith.h"
+ #include "mlir/Conversion/UBToLLVM/UBToLLVM.h"
+ #include "mlir/Conversion/VectorToLLVM/ConvertVectorToLLVM.h"
+ #include "mlir/Dialect/Affine/IR/AffineOps.h"
++#include "mlir/Dialect/Arith/IR/Arith.h"
+ #include "mlir/Dialect/Arith/Transforms/Passes.h"
+ #include "mlir/Dialect/GPU/Transforms/Passes.h"
+ #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
+ #include "mlir/Dialect/MemRef/Transforms/Transforms.h"
+ #include "mlir/Dialect/NVGPU/IR/NVGPUDialect.h"
++#include "mlir/Dialect/Tosa/IR/TosaOps.h"
+ #include "mlir/Dialect/UB/IR/UBOps.h"
+ #include "mlir/Dialect/Vector/IR/VectorOps.h"
+ #include "mlir/Dialect/Vector/Transforms/LoweringPatterns.h"
+@@ -72,9 +75,9 @@ struct ConvertToNVVMPass final
+   using Base::Base;
+ 
+   void getDependentDialects(DialectRegistry &registry) const override {
+-    registry
+-        .insert<gpu::GPUDialect, IREE::GPU::IREEGPUDialect, LLVM::LLVMDialect,
+-                NVVM::NVVMDialect, affine::AffineDialect, ub::UBDialect>();
++    registry.insert<arith::ArithDialect, gpu::GPUDialect,
++                    IREE::GPU::IREEGPUDialect, LLVM::LLVMDialect,
++                    NVVM::NVVMDialect, affine::AffineDialect, ub::UBDialect>();
+   }
+   void runOnOperation() override {
+     ModuleOp m = getOperation();
+@@ -163,6 +166,7 @@ struct ConvertToNVVMPass final
+       populateFuncToLLVMConversionPatterns(converter, llvmPatterns);
+       cf::populateControlFlowToLLVMConversionPatterns(converter, llvmPatterns);
+       arith::populateCeilFloorDivExpandOpsPatterns(llvmPatterns);
++      tosa::populateTosaRescaleToArithConversionPatterns(&llvmPatterns);
+       arith::populateArithToLLVMConversionPatterns(converter, llvmPatterns);
+       vector::populateVectorRankReducingFMAPattern(llvmPatterns);
+       vector::populateVectorInsertExtractStridedSliceTransforms(llvmPatterns);
+@@ -181,6 +185,7 @@ struct ConvertToNVVMPass final
+       target.addLegalDialect<::mlir::LLVM::LLVMDialect>();
+       target.addLegalDialect<::mlir::NVVM::NVVMDialect>();
+       target.addIllegalDialect<gpu::GPUDialect>();
++      target.addIllegalOp<tosa::ApplyScaleOp>();
+       target.addIllegalOp<
+           LLVM::CopySignOp, LLVM::CosOp, LLVM::ExpOp, LLVM::Exp2Op,
+           LLVM::FAbsOp, LLVM::FCeilOp, LLVM::FFloorOp, LLVM::FRemOp,
+diff --git a/compiler/src/iree/compiler/Codegen/LLVMGPU/ConvertToROCDL.cpp b/compiler/src/iree/compiler/Codegen/LLVMGPU/ConvertToROCDL.cpp
+index 7b62de0eb..6e6126f74 100644
+--- a/compiler/src/iree/compiler/Codegen/LLVMGPU/ConvertToROCDL.cpp
++++ b/compiler/src/iree/compiler/Codegen/LLVMGPU/ConvertToROCDL.cpp
+@@ -27,6 +27,7 @@
+ #include "mlir/Conversion/MathToLLVM/MathToLLVM.h"
+ #include "mlir/Conversion/MathToROCDL/MathToROCDL.h"
+ #include "mlir/Conversion/MemRefToLLVM/MemRefToLLVM.h"
++#include "mlir/Conversion/TosaToArith/TosaToArith.h"
+ #include "mlir/Conversion/UBToLLVM/UBToLLVM.h"
+ #include "mlir/Conversion/VectorToLLVM/ConvertVectorToLLVM.h"
+ #include "mlir/Dialect/AMDGPU/IR/AMDGPUDialect.h"
+@@ -37,6 +38,7 @@
+ #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
+ #include "mlir/Dialect/LLVMIR/ROCDLTargetInfo.h"
+ #include "mlir/Dialect/MemRef/Transforms/Transforms.h"
++#include "mlir/Dialect/Tosa/IR/TosaOps.h"
+ #include "mlir/Dialect/UB/IR/UBOps.h"
+ #include "mlir/Dialect/Vector/IR/VectorOps.h"
+ #include "mlir/Dialect/Vector/Transforms/LoweringPatterns.h"
+@@ -234,9 +236,9 @@ struct ConvertToROCDLPass final
+   using Base::Base;
+ 
+   void getDependentDialects(DialectRegistry &registry) const override {
+-    registry.insert<IREE::GPU::IREEGPUDialect, LLVM::LLVMDialect,
+-                    ROCDL::ROCDLDialect, amdgpu::AMDGPUDialect, gpu::GPUDialect,
+-                    ub::UBDialect>();
++    registry.insert<arith::ArithDialect, IREE::GPU::IREEGPUDialect,
++                    LLVM::LLVMDialect, ROCDL::ROCDLDialect,
++                    amdgpu::AMDGPUDialect, gpu::GPUDialect, ub::UBDialect>();
+   }
+   void runOnOperation() override {
+     ModuleOp m = getOperation();
+@@ -385,6 +387,7 @@ struct ConvertToROCDLPass final
+       populateFinalizeMemRefToLLVMConversionPatterns(converter, llvmPatterns);
+       populateFuncToLLVMConversionPatterns(converter, llvmPatterns);
+       cf::populateControlFlowToLLVMConversionPatterns(converter, llvmPatterns);
++      tosa::populateTosaRescaleToArithConversionPatterns(&llvmPatterns);
+       arith::populateArithToLLVMConversionPatterns(converter, llvmPatterns);
+       populateAMDGPUToROCDLConversionPatterns(converter, llvmPatterns,
+                                               *maybeTargetInfo);
+@@ -402,6 +405,7 @@ struct ConvertToROCDLPass final
+       LLVMConversionTarget target(getContext());
+       populateFuncToLLVMFuncOpConversionPattern(converter, llvmPatterns);
+       configureGpuToROCDLConversionLegality(target);
++      target.addIllegalOp<tosa::ApplyScaleOp>();
+       populateMathToROCDLConversionPatterns(converter, llvmPatterns,
+                                             /*target=*/*maybeTargetInfo);
+       ub::populateUBToLLVMConversionPatterns(converter, llvmPatterns);
+diff --git a/compiler/src/iree/compiler/Codegen/LLVMGPU/test/BUILD.bazel b/compiler/src/iree/compiler/Codegen/LLVMGPU/test/BUILD.bazel
+index 39ed51596..783f55c98 100644
+--- a/compiler/src/iree/compiler/Codegen/LLVMGPU/test/BUILD.bazel
++++ b/compiler/src/iree/compiler/Codegen/LLVMGPU/test/BUILD.bazel
+@@ -22,6 +22,7 @@ iree_lit_test_suite(
+         [
+             "1d_vector_canonicalization.mlir",
+             "amdgpu_emulate_narrow_type.mlir",
++            "apply_scale_lowering.mlir",
+             "assign_constant_ordinals.mlir",
+             "cast_address_space_function.mlir",
+             "config_complex_matmul.mlir",
+diff --git a/compiler/src/iree/compiler/Codegen/LLVMGPU/test/CMakeLists.txt b/compiler/src/iree/compiler/Codegen/LLVMGPU/test/CMakeLists.txt
+index 81264c96b..6e407e8d7 100644
+--- a/compiler/src/iree/compiler/Codegen/LLVMGPU/test/CMakeLists.txt
++++ b/compiler/src/iree/compiler/Codegen/LLVMGPU/test/CMakeLists.txt
+@@ -16,6 +16,7 @@ iree_lit_test_suite(
+   SRCS
+     "1d_vector_canonicalization.mlir"
+     "amdgpu_emulate_narrow_type.mlir"
++    "apply_scale_lowering.mlir"
+     "assign_constant_ordinals.mlir"
+     "cast_address_space_function.mlir"
+     "config_complex_matmul.mlir"
+diff --git a/compiler/src/iree/compiler/Codegen/LLVMGPU/test/apply_scale_lowering.mlir b/compiler/src/iree/compiler/Codegen/LLVMGPU/test/apply_scale_lowering.mlir
+new file mode 100644
+index 000000000..704df37b5
+--- /dev/null
++++ b/compiler/src/iree/compiler/Codegen/LLVMGPU/test/apply_scale_lowering.mlir
+@@ -0,0 +1,41 @@
++// RUN: iree-opt --split-input-file --iree-gpu-test-target=gfx942 --iree-codegen-llvmgpu-configuration-pipeline --iree-codegen-llvmgpu-rocdl-lowering-pipeline %s | FileCheck %s --check-prefix=ROCDL
++// RUN: iree-opt --split-input-file --iree-gpu-test-target=sm_80 --iree-codegen-llvmgpu-configuration-pipeline --iree-codegen-llvmgpu-nvvm-lowering-pipeline %s | FileCheck %s --check-prefix=NVVM
++
++#pipeline_layout = #hal.pipeline.layout<bindings = [
++  #hal.pipeline.binding<storage_buffer>,
++  #hal.pipeline.binding<storage_buffer>
++]>
++func.func @apply_scale_dispatch_0() {
++  %mult = arith.constant 1073741824 : i32
++  %shift = arith.constant 31 : i8
++  %0 = hal.interface.binding.subspan layout(#pipeline_layout) binding(0) : !iree_tensor_ext.dispatch.tensor<readonly:tensor<64xi32>>
++  %1 = hal.interface.binding.subspan layout(#pipeline_layout) binding(1) : !iree_tensor_ext.dispatch.tensor<writeonly:tensor<64xi32>>
++  %2 = tensor.empty() : tensor<64xi32>
++  %3 = iree_tensor_ext.dispatch.tensor.load %0, offsets=[0], sizes=[64], strides=[1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<64xi32>> -> tensor<64xi32>
++  %4 = linalg.generic {
++      indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>],
++      iterator_types = ["parallel"]
++  } ins(%3 : tensor<64xi32>) outs(%2 : tensor<64xi32>) {
++  ^bb0(%in: i32, %out: i32):
++    %5 = tosa.apply_scale %in, %mult, %shift rounding_mode<DOUBLE_ROUND> : (i32, i32, i8) -> i32
++    linalg.yield %5 : i32
++  } -> tensor<64xi32>
++  iree_tensor_ext.dispatch.tensor.store %4, %1, offsets=[0], sizes=[64], strides=[1] : tensor<64xi32> -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<64xi32>>
++  return
++}
++
++// ROCDL-LABEL: llvm.func @apply_scale_dispatch_0
++// ROCDL-NOT:   tosa.apply_scale
++// ROCDL:       llvm.sext
++// ROCDL:       llvm.mul
++// ROCDL:       llvm.ashr
++// ROCDL:       llvm.trunc
++// ROCDL:       llvm.return
++
++// NVVM-LABEL: llvm.func @apply_scale_dispatch_0
++// NVVM-NOT:   tosa.apply_scale
++// NVVM:       llvm.sext
++// NVVM:       llvm.mul
++// NVVM:       llvm.ashr
++// NVVM:       llvm.trunc
++// NVVM:       llvm.return
+-- 
+2.56.1.987.g2ec0ab4260-goog
+
