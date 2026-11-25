@@ -163,8 +163,18 @@ static bool test_option_parsers(void) {
       {"", true, 0},
       {" , stack , stack ", true,
        IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_STACK_PEAK},
+      {"inst", true, IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_INST_MIX},
+      {"mem", true, IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_MEM_TRAFFIC},
+      {"stack,inst,mem", true,
+       IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_STACK_PEAK |
+           IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_INST_MIX |
+           IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_MEM_TRAFFIC},
+      {" mem , inst , ", true,
+       IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_INST_MIX |
+           IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_MEM_TRAFFIC},
       {"heap", false, 0},
       {"stack,heap", false, 0},
+      {"inst,unknown", false, 0},
   };
   for (size_t i = 0; i < IREE_ARRAYSIZE(kCollectCases); ++i) {
     uint32_t fields = 0xFFFFFFFFu;

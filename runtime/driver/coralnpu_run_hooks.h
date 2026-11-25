@@ -29,6 +29,20 @@
 extern "C" {
 #endif  // __cplusplus
 
+// Called before each executed instruction on tracing-capable backends with its
+// program counter and raw encoding (low 16 bits for compressed instructions).
+typedef void (*iree_hal_coralnpu_trace_callback_fn_t)(void *user_data,
+                                                      uint32_t pc,
+                                                      uint32_t instruction);
+
+// Called for each core data load or store on tracing-capable backends with its
+// target address, byte size, and direction. Excludes host reads/writes,
+// instruction fetches, and DMA engine transfers.
+typedef void (*iree_hal_coralnpu_memory_access_callback_fn_t)(void *user_data,
+                                                              uint32_t address,
+                                                              uint32_t size,
+                                                              bool is_store);
+
 // Access to the core that runs a dispatch.
 typedef struct iree_hal_coralnpu_core_access_t {
   // Passed to the functions below.
@@ -42,6 +56,20 @@ typedef struct iree_hal_coralnpu_core_access_t {
   // The write may advance the cycle counter (e.g. on Verilator).
   void (*write_mem)(void *self, uint32_t address, const void *data,
                     size_t size);
+  // Installs an instruction-trace callback on the core, or clears it when
+  // |callback| is NULL. Optional (may be NULL). Returns false if the backend
+  // does not support instruction tracing. The execution backend clears any
+  // installed callback immediately after the core stops.
+  bool (*set_trace_callback)(void *self,
+                             iree_hal_coralnpu_trace_callback_fn_t callback,
+                             void *user_data);
+  // Installs a core data memory-access callback, or clears it when |callback|
+  // is NULL. Optional (may be NULL). Returns false if the backend does not
+  // support memory-access observation. The execution backend clears any
+  // installed callback immediately after the core stops.
+  bool (*set_memory_access_callback)(
+      void *self, iree_hal_coralnpu_memory_access_callback_fn_t callback,
+      void *user_data);
 } iree_hal_coralnpu_core_access_t;
 
 // The run of a dispatch: the core runs the program of the dispatch from its
@@ -55,6 +83,11 @@ typedef struct iree_hal_coralnpu_run_t {
   // End of the dispatch data that the host placed in the heap of the
   // firmware, which starts at `__heap_start`.
   uint32_t heap_cursor;
+  // Address range of simulated or hardware DDR exposed for dispatch bindings
+  // (starting above any reserved guest debug/DMA trace buffer, e.g.
+  // IREE_HAL_CORALNPU_DDR_START), or {0, 0} if the backend has no DDR window.
+  uint32_t ddr_start;
+  uint32_t ddr_size;
   // Whether the core halted; set before after_run.
   bool halted;
 } iree_hal_coralnpu_run_t;

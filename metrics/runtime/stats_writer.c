@@ -93,9 +93,17 @@ iree_status_t iree_hal_coralnpu_stats_collect_parse(iree_string_view_t value,
       *out_fields |= IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_STACK_PEAK;
       continue;
     }
+    if (iree_string_view_equal(name, IREE_SV("inst"))) {
+      *out_fields |= IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_INST_MIX;
+      continue;
+    }
+    if (iree_string_view_equal(name, IREE_SV("mem"))) {
+      *out_fields |= IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_MEM_TRAFFIC;
+      continue;
+    }
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                             "unknown CoralNPU stats collector '%.*s' "
-                            "(expected 'stack')",
+                            "(expected 'stack', 'inst' or 'mem')",
                             (int)name.size, name.data);
   }
   return iree_ok_status();

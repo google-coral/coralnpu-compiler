@@ -46,6 +46,19 @@ iree_cc_library(
   PUBLIC
 )
 
+# Pure-C RISC-V RV32 / RVV / Zvt instruction encoding classifier.
+iree_cc_library(
+  NAME
+    inst_decode
+  HDRS
+    "inst_decode.h"
+  INCLUDES
+    "${CMAKE_SOURCE_DIR}"
+  DEPS
+    ::dispatch_stats
+  PUBLIC
+)
+
 # Reads the memory layout of the firmware of a dispatch from its ELF.
 iree_cc_library(
   NAME
@@ -93,6 +106,7 @@ iree_cc_library(
     "${CMAKE_SOURCE_DIR}"
   DEPS
     ::dispatch_stats
+    ::inst_decode
     ::stack_peak
     coralnpu_runtime::driver::run_hooks
     iree::base

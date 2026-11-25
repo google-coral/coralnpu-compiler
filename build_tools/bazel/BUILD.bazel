@@ -18,6 +18,13 @@ load(":multi_platform.bzl", "multi_platform_package")
 
 package(default_visibility = ["//visibility:public"])
 
+# Used to optimize hot per-instruction simulator/telemetry callbacks under
+# --config=dev without altering -c dbg or -c opt builds.
+config_setting(
+    name = "fastbuild",
+    values = {"compilation_mode": "fastbuild"},
+)
+
 exports_files(["create_wheel.py"])
 
 # Binaries: iree-compile, iree-opt, iree-run-module, iree-benchmark-module

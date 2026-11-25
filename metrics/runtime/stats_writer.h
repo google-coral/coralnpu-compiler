@@ -43,6 +43,11 @@ iree_status_t iree_hal_coralnpu_stats_format_parse(
 // Parses |value|, a comma-separated list of opt-in (costly) collectors, into
 // the IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_* bits they enable. Collectors:
 //   stack: peak stack use (IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_STACK_PEAK).
+//   inst:  whole-dispatch dynamic instruction mix on tracing-capable backends
+//          (IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_INST_MIX).
+//   mem:   whole-dispatch core data byte traffic by memory region on
+//          tracing-capable backends
+//          (IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_MEM_TRAFFIC).
 // An empty list enables none; unknown collectors are rejected.
 iree_status_t iree_hal_coralnpu_stats_collect_parse(iree_string_view_t value,
                                                     uint32_t *out_fields);

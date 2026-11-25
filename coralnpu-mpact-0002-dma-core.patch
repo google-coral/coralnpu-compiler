@@ -12,10 +12,10 @@ invalid-offset (and sub-word/misaligned) access faults, and per-run
 CSR/layout reset matching DmaCsr.scala and CoreAxi.scala.
 ---
 diff --git a/sim/hw_sim/mpact_simulator.cc b/sim/hw_sim/mpact_simulator.cc
-index 2910f96..339adef 100644
+index 8954ba5..de2813a 100644
 --- a/sim/hw_sim/mpact_simulator.cc
 +++ b/sim/hw_sim/mpact_simulator.cc
-@@ -51,26 +51,34 @@ const uint32_t kAddrMailbox = 0x401fc000;  // user-configurable
+@@ -52,26 +52,34 @@ const uint32_t kAddrMailbox = 0x401fc000;  // user-configurable
  // raises on ebreak.
  constexpr uint32_t kMcauseUsageFault = 25;
  
@@ -59,7 +59,7 @@ index 2910f96..339adef 100644
  
  // The callbacks set with SetTraceCallback and SetMemoryAccessCallback.
  struct ObserverState {
-@@ -97,25 +105,64 @@ class DmaMemoryWrapper : public ::mpact::sim::util::MemoryInterface {
+@@ -98,25 +106,64 @@ class DmaMemoryWrapper : public ::mpact::sim::util::MemoryInterface {
  
    ~DmaMemoryWrapper() override = default;
  
@@ -134,7 +134,7 @@ index 2910f96..339adef 100644
      }
      parent_->Store(address, db);
    }
-@@ -159,101 +206,224 @@ class DmaMemoryWrapper : public ::mpact::sim::util::MemoryInterface {
+@@ -162,101 +209,224 @@ class DmaMemoryWrapper : public ::mpact::sim::util::MemoryInterface {
      }
    }
  
@@ -421,7 +421,7 @@ index 2910f96..339adef 100644
  };
  
  // Wraps a decoded instruction to call the trace callback before executing it.
-@@ -352,6 +522,7 @@ class MpactSimulator final : public CoralNPUSimulator {
+@@ -391,6 +561,7 @@ class MpactSimulator final : public CoralNPUSimulator {
          rv_decoder_(&rv_state_, &dma_memory_),
          observing_decoder_(&rv_decoder_, &memory_, &observer_state_),
          rv_top_("CoralNPUPlaceholder", &rv_state_, &observing_decoder_) {
@@ -429,7 +429,7 @@ index 2910f96..339adef 100644
      // Make sure the architectural and abi register aliases are added.
      std::string reg_name;
      for (int i = 0; i < 32; i++) {
-@@ -504,6 +675,10 @@ class MpactSimulator final : public CoralNPUSimulator {
+@@ -543,6 +714,10 @@ class MpactSimulator final : public CoralNPUSimulator {
    bool fault_ = false;
    // Whether the last run failed, so that the state of the core is unknown.
    bool run_failed_ = false;
@@ -440,7 +440,7 @@ index 2910f96..339adef 100644
  };
  
  void MpactSimulator::ReadMem(uint32_t addr, size_t size, char* data) {
-@@ -525,6 +700,16 @@ const CoralNPUMailbox& MpactSimulator::ReadMailbox() {
+@@ -564,6 +739,16 @@ const CoralNPUMailbox& MpactSimulator::ReadMailbox() {
  }
  
  void MpactSimulator::WriteMem(uint32_t addr, size_t size, const char* data) {
@@ -457,7 +457,7 @@ index 2910f96..339adef 100644
    auto result = rv_top_.WriteMemory(addr, data, size);
    if (!result.ok()) {
      std::cerr << "Error: " << result.status() << std::endl;
-@@ -542,10 +727,16 @@ void MpactSimulator::WriteMailbox(const CoralNPUMailbox& mailbox) {
+@@ -581,11 +766,17 @@ void MpactSimulator::WriteMailbox(const CoralNPUMailbox& mailbox) {
  }
  
  void MpactSimulator::Run(uint32_t start_addr) {
@@ -465,6 +465,7 @@ index 2910f96..339adef 100644
 +  // The core and DmaCore CSR state of the previous run don't apply to this one.
    halted_ = false;
    fault_ = false;
+   // NOMUTANTS(SBR): Reset for unreachable rv_top_.Run()/Wait() failure paths.
    run_failed_ = false;
 +  if (saw_tcm_write_) {
 +    highmem_layout_ = saw_highmem_write_;
@@ -475,16 +476,3 @@ index 2910f96..339adef 100644
    absl::Status pc_write = rv_top_.WriteRegister("pc", start_addr);
    assert(pc_write.ok());
  }
-@@ -559,9 +750,9 @@ bool MpactSimulator::WaitForTermination(int timeout) {
-     if (!status.ok() || !reason.ok()) {
-       observer_state_.core_running = false;
-       run_failed_ = true;
--      LOG(ERROR) << "Simulator run failed: "
--                 << (!status.ok() ? status.status() : reason.status())
--                        .message();
-+      LOG(ERROR)
-+          << "Simulator run failed: "
-+          << (!status.ok() ? status.status() : reason.status()).message();
-       return false;
-     }
-     if (*reason !=

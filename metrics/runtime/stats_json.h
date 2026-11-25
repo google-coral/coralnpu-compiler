@@ -43,6 +43,13 @@ extern "C" {
 //                  {start, size, used}, except for the stack, which is
 //                  {start, size, peak, overflow}: peak and overflow need the
 //                  stack collector (iree_hal_coralnpu_stats_collect_parse).
+//   inst_mix       {zvt: {mac, move, config}, rvv: {compute, load, store,
+//                  config}, scalar: {compute, load, store, other}}:
+//                  whole-dispatch retired instruction counts; needs the inst
+//                  collector on a tracing-capable backend.
+//   mem_traffic    {itcm, dtcm, ddr, other}: whole-dispatch core data traffic,
+//                  each {read_bytes, write_bytes} (excludes ifetch and DMA);
+//                  needs the mem collector on a tracing-capable backend.
 #define IREE_HAL_CORALNPU_STATS_SCHEMA "coralnpu.stats.v1"
 
 // Appends one single-line JSON record (ending with '\n') for a dispatch to

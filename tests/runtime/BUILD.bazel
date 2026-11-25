@@ -12,12 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("//crt:rv32.bzl", "coralnpu_rv32_elf")
 
 package(
     default_visibility = ["//visibility:public"],
     licenses = ["notice"],  # Apache 2.0
+)
+
+cc_library(
+    name = "test_utils",
+    testonly = True,
+    hdrs = ["test_utils.h"],
 )
 
 coralnpu_rv32_elf(
@@ -40,6 +47,32 @@ cc_test(
         "target=coralnpu",
     ],
     deps = [
+        ":test_utils",
+        "//runtime/sim:simulation",
+        "//runtime/sim:simulator",
+        "//runtime/sim:simulator_mpact",
+        "@iree_core//runtime/src/iree/base",
+        "@iree_core//runtime/src/iree/hal/local:executable_library",
+    ],
+)
+
+# Verifies MPACT decode-cache invalidation on untraced <-> traced reuse across
+# single and multiple ITCM images, plus post-run callback clearing.
+cc_test(
+    name = "simulator_trace_reuse_test",
+    srcs = ["simulator_trace_reuse_test.cc"],
+    args = ["$(rootpath :local_memory_size_firmware.elf)"],
+    data = [":local_memory_size_firmware.elf"],
+    linkstatic = True,
+    tags = [
+        "ci",
+        "driver=coralnpu",
+        "simulator=mpact",
+        "target=coralnpu",
+    ],
+    deps = [
+        ":test_utils",
+        "//runtime/driver:run_hooks",
         "//runtime/sim:simulation",
         "//runtime/sim:simulator",
         "//runtime/sim:simulator_mpact",

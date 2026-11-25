@@ -145,7 +145,13 @@ formatting (`metrics/runtime/stats_pretty.h`) to write the collected statistics:
   (`crt/coralnpu_dispatch.h`);
 - the memory footprint: the ITCM and DTCM that the firmware ELF uses
   (`firmware_memory.h`), the heap that the dispatch data uses and, as an opt-in,
-  the peak stack use (`stack_peak.h`).
+  the peak stack use (`stack_peak.h`);
+- opt-in simulator telemetry on tracing-capable backends (MPACT): whole-dispatch
+  dynamic instruction mix (`inst`, classified by `inst_decode.h` into 11 Zvt,
+  RVV, and scalar buckets) and whole-dispatch core data byte traffic by region
+  (`mem`, partitioned across ITCM, DTCM, DDR, and `other`), rendered additively
+  in `coralnpu.stats.v1` JSON Lines and as conditional grouped sub-tables in
+  `pretty` mode.
 
 The `--coralnpu_stats_*` flags in the top-level `README.md` select the output
 format, the output file and the opt-in collectors.

@@ -153,6 +153,8 @@ class StatsTest(unittest.TestCase):
     else:
       self.assertNotIn("peak", memory["stack"])
       self.assertNotIn("overflow", memory["stack"])
+    self.assertNotIn("inst_mix", record)
+    self.assertNotIn("mem_traffic", record)
 
   def test_json_file(self):
     with tempfile.TemporaryDirectory(dir=os.environ.get("TEST_TMPDIR")) as tmp:
@@ -163,13 +165,13 @@ class StatsTest(unittest.TestCase):
       with open(path) as f:
         lines = f.read().splitlines()
     records = [json.loads(line) for line in lines]
-    # Every line is a record, and both functions' dispatches are present even
-    # though each function runs on its own device.
+    # Every line is a record, and all three functions' dispatches are present
+    # even though each function runs on its own device.
     self.assertEqual(len(records), len(lines))
     for record in records:
       self.assert_valid_record(record, stack=False)
     names = {record["dispatch"]["name"] for record in records}
-    self.assertGreaterEqual(len(names), 2, records)
+    self.assertGreaterEqual(len(names), 3, records)
 
   def test_json_stdout(self):
     result = run_check_module(
@@ -179,7 +181,7 @@ class StatsTest(unittest.TestCase):
     )
     self.assertEqual(result.returncode, 0, result.stderr)
     records = json_records(result.stdout)
-    self.assertGreaterEqual(len(records), 2, result.stdout)
+    self.assertGreaterEqual(len(records), 3, result.stdout)
     for record in records:
       self.assert_valid_record(record, stack=True)
 
@@ -189,12 +191,14 @@ class StatsTest(unittest.TestCase):
     self.assertIn("CoralNPU dispatch stats (backend: mpact)", result.stderr)
     self.assertIn("executable::export", result.stderr)
     self.assertIn("(total)", result.stderr)
-    self.assertIn("kcycles(total)", result.stderr)
-    self.assertIn("kinstret(total)", result.stderr)
-    self.assertIn("itcm(max)", result.stderr)
-    self.assertIn("data(max)", result.stderr)
-    self.assertIn("heap(max)", result.stderr)
-    self.assertIn("stack(max)", result.stderr)
+    self.assertIn("- cycles -", result.stderr)
+    self.assertIn("- kernel -", result.stderr)
+    self.assertIn("- max (B) -", result.stderr)
+    self.assertIn("dispatches", result.stderr)
+    self.assertIn("instret", result.stderr)
+    self.assertIn("stack", result.stderr)
+    self.assertNotIn("Instruction mix", result.stderr)
+    self.assertNotIn("Memory traffic in bytes", result.stderr)
     totals = [
         line.split()
         for line in result.stderr.splitlines()
@@ -212,11 +216,94 @@ class StatsTest(unittest.TestCase):
       self.assertGreater(heap, 0)
       self.assertEqual(row[8], "-")
     result = run_check_module("--coralnpu_stats_format=pretty",
-                              "--coralnpu_stats_collect=stack")
+                              "--coralnpu_stats_collect=stack,inst,mem")
     self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertIn("Instruction mix", result.stderr)
+    self.assertIn("Memory traffic in bytes", result.stderr)
+    self.assertIn("- zvt -", result.stderr)
+    self.assertIn("- rvv -", result.stderr)
+    self.assertIn("- scalar -", result.stderr)
+    self.assertIn("- dtcm -", result.stderr)
+    self.assertIn("- ddr -", result.stderr)
+    # Walk sections so each table's (total) row is checked independently.
+    table = None
+    seen_tables = set()
     for line in result.stderr.splitlines():
-      if line.endswith("  (total)"):
-        self.assertGreater(int(line.split()[8]), 0)
+      if line.startswith("CoralNPU dispatch stats "):
+        table = "main"
+      elif line.startswith("Instruction mix "):
+        table = "inst"
+      elif line.startswith("Memory traffic in bytes "):
+        table = "mem"
+      elif line.endswith("  (total)"):
+        row = line.split()
+        seen_tables.add(table)
+        if table == "main":
+          self.assertGreater(int(row[8]), 0)
+        elif table == "inst":
+          counts = [int(x) for x in row[:12]]
+          self.assertGreater(counts[0], 0)
+          self.assertEqual(counts[0], sum(counts[1:]))
+        elif table == "mem":
+          # rd/wr across itcm, dtcm, ddr, other (dtcm + ddr must be non-zero).
+          traffic = [int(x) for x in row[:8]]
+          self.assertGreater(traffic[2] + traffic[3], 0)  # dtcm
+          self.assertGreater(traffic[4] + traffic[5], 0)  # ddr
+    self.assertEqual(seen_tables, {"main", "inst", "mem"})
+
+  def test_inst_mix_and_mem_traffic(self):
+    # Independent inst-only collection omits mem_traffic.
+    inst_only = run_check_module(
+        "--coralnpu_stats_format=json",
+        "--coralnpu_stats_file=-",
+        "--coralnpu_stats_collect=inst",
+    )
+    self.assertEqual(inst_only.returncode, 0, inst_only.stderr)
+    inst_records = json_records(inst_only.stdout)
+    self.assertGreaterEqual(len(inst_records), 3, inst_only.stdout)
+    for record in inst_records:
+      self.assertIn("inst_mix", record)
+      self.assertNotIn("mem_traffic", record)
+
+    # Independent mem-only collection omits inst_mix.
+    mem_only = run_check_module(
+        "--coralnpu_stats_format=json",
+        "--coralnpu_stats_file=-",
+        "--coralnpu_stats_collect=mem",
+    )
+    self.assertEqual(mem_only.returncode, 0, mem_only.stderr)
+    mem_records = json_records(mem_only.stdout)
+    self.assertGreaterEqual(len(mem_records), 3, mem_only.stdout)
+    for record in mem_records:
+      self.assertNotIn("inst_mix", record)
+      self.assertIn("mem_traffic", record)
+
+    # Full stack,inst,mem collection exercises Zvt, RVV, scalar, and DTCM/DDR.
+    result = run_check_module(
+        "--coralnpu_stats_format=json",
+        "--coralnpu_stats_file=-",
+        "--coralnpu_stats_collect=stack,inst,mem",
+    )
+    self.assertEqual(result.returncode, 0, result.stderr)
+    records = json_records(result.stdout)
+    self.assertGreaterEqual(len(records), 3, result.stdout)
+    saw_zvt_dispatch = False
+    for record in records:
+      mix = record["inst_mix"]
+      total_insts = sum(sum(group.values()) for group in mix.values())
+      self.assertEqual(total_insts, record["cycles"]["total"])
+      self.assertGreater(sum(mix["scalar"].values()), 0)
+      self.assertGreater(sum(mix["rvv"].values()), 0)
+      if mix["zvt"]["mac"] > 0:
+        saw_zvt_dispatch = True
+        self.assertGreater(mix["zvt"]["move"], 0)
+        self.assertGreater(mix["zvt"]["config"], 0)
+      mem = record["mem_traffic"]
+      self.assertGreater(mem["dtcm"]["read_bytes"] + mem["dtcm"]["write_bytes"],
+                         0)
+      self.assertGreater(mem["ddr"]["read_bytes"] + mem["ddr"]["write_bytes"],
+                         0)
+    self.assertTrue(saw_zvt_dispatch, records)
 
   def test_stack_overflow(self):
     with tempfile.TemporaryDirectory(dir=os.environ.get("TEST_TMPDIR")) as tmp:
@@ -292,9 +379,9 @@ class StatsTest(unittest.TestCase):
       self.assertTrue(totals, pretty.stderr)
       for row in totals:
         self.assertGreater(int(row[1]), 0)  # failed
-        self.assertGreater(int(row[2]), 0)  # cycles(total)
-        self.assertEqual(row[3], "-")  # kcycles(total)
-        self.assertEqual(row[4], "-")  # kinstret(total)
+        self.assertGreater(int(row[2]), 0)  # cycles.total
+        self.assertEqual(row[3], "-")  # kernel.cycles
+        self.assertEqual(row[4], "-")  # kernel.instret
 
   def test_env_fallback(self):
     # The environment applies unless the flags are set.
@@ -303,7 +390,7 @@ class StatsTest(unittest.TestCase):
                               CORALNPU_STATS_COLLECT="stack")
     self.assertEqual(result.returncode, 0, result.stderr)
     records = json_records(result.stdout)
-    self.assertGreaterEqual(len(records), 2, result.stdout)
+    self.assertGreaterEqual(len(records), 3, result.stdout)
     for record in records:
       self.assert_valid_record(record, stack=True)
     result = run_check_module("--coralnpu_stats_format=pretty",

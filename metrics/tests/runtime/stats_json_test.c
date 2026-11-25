@@ -30,6 +30,8 @@
 #define F_KINSTRET IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_INSTRET_KERNEL
 #define F_MEMORY IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_MEMORY
 #define F_STACK IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_STACK_PEAK
+#define F_INST IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_INST_MIX
+#define F_MEM IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_MEM_TRAFFIC
 
 typedef struct json_case_t {
   const char *name;
@@ -198,6 +200,79 @@ int main(void) {
               "\"dispatch\":{\"executable\":\"\",\"name\":\"\",\"ordinal\":0},"
               "\"backend\":{\"simulator\":\"\"},"
               "\"status\":{\"code\":\"OK\"}}\n",
+      },
+      {
+          // Additive inst_mix and mem_traffic without memory footprint.
+          .name = "inst_mix_and_mem_traffic",
+          .backend = IREE_SV("mpact"),
+          .info = {.executable_name = IREE_SV("m"),
+                   .export_name = IREE_SV("mm")},
+          .stats =
+              {
+                  .valid_fields = F_INST | F_MEM,
+                  .inst_mix =
+                      {
+                          .counts =
+                              {
+                                  [IREE_HAL_CORALNPU_INST_ZVT_MAC] = 32,
+                                  [IREE_HAL_CORALNPU_INST_ZVT_MOVE] = 16,
+                                  [IREE_HAL_CORALNPU_INST_ZVT_CONFIG] = 4,
+                                  [IREE_HAL_CORALNPU_INST_RVV_COMPUTE] = 48,
+                                  [IREE_HAL_CORALNPU_INST_RVV_LOAD] = 64,
+                                  [IREE_HAL_CORALNPU_INST_RVV_STORE] = 16,
+                                  [IREE_HAL_CORALNPU_INST_RVV_CONFIG] = 8,
+                                  [IREE_HAL_CORALNPU_INST_SCALAR_COMPUTE] = 100,
+                                  [IREE_HAL_CORALNPU_INST_SCALAR_LOAD] = 52,
+                                  [IREE_HAL_CORALNPU_INST_SCALAR_STORE] = 28,
+                                  [IREE_HAL_CORALNPU_INST_SCALAR_OTHER] = 52,
+                              }},
+                  .mem_traffic =
+                      {.regions =
+                           {
+                               [IREE_HAL_CORALNPU_MEM_REGION_ITCM] = {4, 0},
+                               [IREE_HAL_CORALNPU_MEM_REGION_DTCM] = {640, 512},
+                               [IREE_HAL_CORALNPU_MEM_REGION_DDR] = {4096,
+                                                                     1024},
+                               [IREE_HAL_CORALNPU_MEM_REGION_OTHER] = {8, 12},
+                           }},
+              },
+          .status_code = IREE_STATUS_OK,
+          .expected =
+              "{\"schema\":\"coralnpu.stats.v1\","
+              "\"dispatch\":{\"executable\":\"m\",\"name\":\"mm\","
+              "\"ordinal\":0},"
+              "\"backend\":{\"simulator\":\"mpact\"},"
+              "\"status\":{\"code\":\"OK\"},"
+              "\"inst_mix\":{\"zvt\":{\"mac\":32,\"move\":16,\"config\":4},"
+              "\"rvv\":{\"compute\":48,\"load\":64,\"store\":16,\"config\":8},"
+              "\"scalar\":{\"compute\":100,\"load\":52,\"store\":28,"
+              "\"other\":52}},"
+              "\"mem_traffic\":{\"itcm\":{\"read_bytes\":4,\"write_bytes\":0},"
+              "\"dtcm\":{\"read_bytes\":640,\"write_bytes\":512},"
+              "\"ddr\":{\"read_bytes\":4096,\"write_bytes\":1024},"
+              "\"other\":{\"read_bytes\":8,\"write_bytes\":12}}}\n",
+      },
+      {
+          // Independent inst_mix without mem_traffic.
+          .name = "inst_mix_only",
+          .backend = IREE_SV("mpact"),
+          .info = {.executable_name = IREE_SV("m"),
+                   .export_name = IREE_SV("k")},
+          .stats =
+              {.valid_fields = F_INST,
+               .inst_mix = {.counts = {[IREE_HAL_CORALNPU_INST_SCALAR_OTHER] =
+                                           1}}},
+          .status_code = IREE_STATUS_OK,
+          .expected =
+              "{\"schema\":\"coralnpu.stats.v1\","
+              "\"dispatch\":{\"executable\":\"m\",\"name\":\"k\",\"ordinal\":0}"
+              ","
+              "\"backend\":{\"simulator\":\"mpact\"},"
+              "\"status\":{\"code\":\"OK\"},"
+              "\"inst_mix\":{\"zvt\":{\"mac\":0,\"move\":0,\"config\":0},"
+              "\"rvv\":{\"compute\":0,\"load\":0,\"store\":0,\"config\":0},"
+              "\"scalar\":{\"compute\":0,\"load\":0,\"store\":0,"
+              "\"other\":1}}}\n",
       },
   };
 

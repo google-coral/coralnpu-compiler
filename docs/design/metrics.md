@@ -42,14 +42,30 @@ and simulator backends (`runtime/sim/`) across two narrow C boundaries:
      immediately around `coralnpu_simulator_run`. Hooks are not called if ELF
      loading or `.heap` staging fails before the core runs.
    - Each hook receives `iree_hal_coralnpu_run_t`, which provides core
-     callbacks (`cycle_count`, `read_mem`, `write_mem`), the mailbox address
+     callbacks (`cycle_count`, `read_mem`, `write_mem`, and optional
+     `set_trace_callback` and `set_memory_access_callback`), the mailbox address
      (`dispatch_request_addr`), the `.heap` bump-allocator end address
-     (`heap_cursor`), and whether the core halted at `mpause` (`halted`).
+     (`heap_cursor`), the backend HAL-binding DDR window (`ddr_start`,
+     `ddr_size`, starting at `IREE_HAL_CORALNPU_DDR_START` above any reserved
+     guest DMA trace region), and whether the core halted at `mpause`
+     (`halted`).
+   - `simulator_inline.c` clears both trace and memory-access callbacks right
+     after `coralnpu_simulator_run` (before `after_run`), so collector pointers
+     never outlive a dispatch on reused simulators. At the start of
+     `MpactSimulator::WaitForTermination()` (upstreamed in `coralnpu_mpact`
+     `0b9e64a0`), MPACT checks `ObservingDecoder::NeedsCacheInvalidation()`
+     against `has_unwrapped_` and `has_wrapped_`. On a mismatch, it calls
+     `RiscVTop::InvalidateDecodeCache()` (upstreamed in `mpact-riscv`
+     `3351913e`, extended across all `decode_caches_` in
+     `mpact-riscv-0004-speed-up-emulation.patch`). This prevents missed
+     callbacks on `untraced -> traced`, removes `ObservedInstruction` wrapper
+     overhead on `traced -> untraced`, and keeps caches warm across consecutive
+     traced or untraced dispatches.
    - **Cycle Counter Ordering Invariant on RTL**: On Verilator, `read_mem` and
      `write_mem` advance the simulator cycle counter. Therefore, `before_run` in
      `metrics/runtime/stats_collector.c` reads `cycle_count` last (after any
-     stack painting), and `after_run` reads `cycle_count` first (before reading
-     the mailbox or scanning the stack).
+     stack painting and callback registration), and `after_run` reads
+     `cycle_count` first (before reading the mailbox or scanning the stack).
 
 ```text
              +----------------------------------------------------+
@@ -69,10 +85,11 @@ and simulator backends (`runtime/sim/`) across two narrow C boundaries:
                   v                    :   |                 v                |
 +----------------------------------+   :   |  [stats_collector.c]             |
 | SIMULATOR (runtime/sim/)         |  [B2] |   - heap.used, optional stack    |
-|  [simulator_inline.c]            |   :   |     paint, start cycle_count     |
-|   3. before_run(&run) -----------+===:==>|   - end cycle_count, mailbox     |
-|   4. coralnpu_simulator_run()    |   :   |     read, optional stack scan    |
-|   6. after_run(&run) ------------+===:==>|                                  |
+|  [simulator_inline.c]            |   :   |     paint, optional trace/mem    |
+|   3. before_run(&run) -----------+===:==>|     callbacks, start cycle_count |
+|   4. coralnpu_simulator_run()    |   :   |   - inst_decode + region bytes   |
+|      (+ clear callbacks)         |   :   |   - end cycle_count, mailbox     |
+|   6. after_run(&run) ------------+===:==>|     read, optional stack scan    |
 +-----------------+----------------+   :   +----------------------------------+
                   | 4. run             :
                   v                    :   [B1] coralnpu_dispatch_observer.h
@@ -145,7 +162,72 @@ and simulator backends (`runtime/sim/`) across two narrow C boundaries:
   `overflow` to `true` if any guard word was overwritten, or if no guard
   existed and the bottom word of the stack was overwritten.
 
-### 1.4 Statistics Writer Modules, Formatting & Verification (`metrics/runtime/`)
+### 1.4 Simulator Instruction-Mix & Core Memory Traffic (`metrics/runtime/`)
+
+Opt-in simulator telemetry is enabled via `--coralnpu_stats_collect` (`inst` and
+`mem`, parsed alongside `stack` by `iree_hal_coralnpu_stats_collect_parse`) and
+wired through `CoralNPUSimulator::SetTraceCallback(..., /*disasm=*/false)` and
+`SetMemoryAccessCallback(...)` (`runtime/sim/simulator_api.h`,
+`runtime/sim/simulator.cpp`). On backends that do not support these callbacks
+(Verilator, Spike, FPGA), `set_*_callback` returns `false` and the collector
+silently leaves `FIELD_INST_MIX` and `FIELD_MEM_TRAFFIC` unset. Both collectors
+cover the full dispatch run (`_start` to `mpause`, including failed runs):
+
+- **Pure-C Instruction Encoding Classifier (`inst_decode.h`)**:
+  `iree_hal_coralnpu_inst_classify` is a header-only `static inline` classifier
+  depending only on `dispatch_stats.h` (which stays header-only with zero
+  dependencies and defines `iree_hal_coralnpu_inst_class_t`) so
+  `stats_collector.c` inlines classification on the per-instruction hot path.
+  It decodes raw 32-bit (and 16-bit compressed) encodings into 11 mutually
+  exclusive, collectively exhaustive buckets summing to total executed
+  instructions:
+
+  | Group    | Bucket    | Encodings Covered                                                                                                                              |
+  | :------- | :-------- | :--------------------------------------------------------------------------------------------------------------------------------------------- |
+  | `zvt`    | `mac`     | `vtmms.tvv`, `vtmmu.tvv`, `vtfmm.tvv`, `vtfmm.alt.tvv` (`OP-VE`)                                                                               |
+  | `zvt`    | `move`    | `vtmv.v.t`, `vtmv.t.v` (`OP-V`/`OPMVX`); `vtle*`, `vtse*` (`LOAD-FP`/`STORE-FP`, `funct3=0b111`, `mew=1`, `mop=0b00`, `vm=1`, `nf<=3`)         |
+  | `zvt`    | `config`  | `msetmtype*` (`msetmtypei` with `altfmt` bit 28 = `0`/`1`), `msettn`/`msettm`/`msettk` (`OP-V`/`OPCFG`); `vtzero`/`vtdiscard` (`OP-V`/`OPMVX`) |
+  | `rvv`    | `compute` | Remaining non-Zvt `OP-V` arithmetic, FP, BF16, mask, permute, and reduction instructions                                                       |
+  | `rvv`    | `load`    | `LOAD-FP` with `funct3` in `{0b000, 0b101, 0b110, 0b111}` and `mew=0`                                                                          |
+  | `rvv`    | `store`   | `STORE-FP` with `funct3` in `{0b000, 0b101, 0b110, 0b111}` and `mew=0`                                                                         |
+  | `rvv`    | `config`  | `vsetvli`, `vsetivli`, `vsetvl` (`OP-V`/`OPCFG`)                                                                                               |
+  | `scalar` | `compute` | RV32I/M/Zbb/F/Zfbfmin arithmetic, conversions, register moves, `lui`, `auipc`                                                                  |
+  | `scalar` | `load`    | Scalar integer (`lb`/`lh`/`lw`/`lbu`/`lhu`) and FP (`flh`/`flw`/`fld`/`flq`) loads                                                             |
+  | `scalar` | `store`   | Scalar integer (`sb`/`sh`/`sw`) and FP (`fsh`/`fsw`/`fsd`/`fsq`) stores                                                                        |
+  | `scalar` | `other`   | Branches, jumps, `fence`, CSR/`system`/`mpause`, 16-bit compressed, and unrecognized encodings                                                 |
+
+  - *`LOAD-FP`/`STORE-FP` Disambiguation*: Decoding partitions `funct3` before
+    checking `mew`. Scalar FP ops (`funct3` in `{0b001..0b100}`) store offset
+    bit 8 at bit 28, so checking `funct3` first prevents negative or `>= 256`-
+    byte spills from colliding with `vtle*`/`vtse*`.
+  - *Scope & Accuracy Caveat*: Because `crt/rv32.bzl` compiles the CRT strictly
+    as scalar RV32 (`-march=rv32imf_zicsr_zifencei_zbb`), `zvt.*` and `rvv.*`
+    counts are 100% kernel-only, while `scalar.*` includes ~250–300 CRT startup
+    and teardown instructions. Dynamic instruction counts are unweighted by
+    hardware work or RTL cycles.
+- **Core Data Byte Traffic by Region (`stats_collector.c`)**:
+  `mem` accumulates exact `{read_bytes, write_bytes}` across four disjoint
+  regions (`itcm`, `dtcm`, `ddr`, `other`) using a fast non-straddling DTCM/DDR
+  check backed by 64-bit interval partitioning. The collector compares accesses
+  against ELF TCM bounds (`stats.memory.{itcm,dtcm}`) and the HAL-binding DDR
+  window (`[IREE_HAL_CORALNPU_DDR_START, IREE_HAL_CORALNPU_DDR_END)`). Any
+  straddling access splits across its overlapping regions, and only the
+  uncovered bytes—including DMA CSR MMIO (`0x32000` / `0x202000`) and the
+  temporary guest DMA trace (`0x80003000`)—bill to `other` so
+  `itcm + dtcm + ddr + other == size`. Without ELF metadata, ITCM and DTCM have
+  size 0 and accesses classify against DDR and `other`. To avoid crossing from
+  `-O3` MPACT into `-O0` code per instruction under `--config=dev`,
+  `//runtime/sim:simulator` and `//metrics/runtime:stats_collector` set
+  `copts = ["-O2"]` via `select()` on `compilation_mode = "fastbuild"` (leaving
+  `-c dbg` at `-O0` and `-c opt` untouched).
+  - *Scope & Accuracy Caveat*: Reports exact core load/store **bytes only**
+    (excluding host `ReadMem`/`WriteMem`, instruction fetches, and DMA engine
+    transfers). Raw simulator callback invocation counts are omitted because
+    MPACT's emulation fast path mixes per-instruction scalar calls, per-16-byte
+    vector-register beats, and per-element masked/strided calls. `ddr` bytes are
+    100% kernel-only; `dtcm` includes CRT `.bss`/mailbox/stack setup.
+
+### 1.5 Statistics Writer Modules, Formatting & Verification (`metrics/runtime/`)
 
 The dispatch statistics writer is split into a thin thread-safe coordinator and
 two single-threaded, `<stdio.h>`-free formatting modules:
@@ -166,11 +248,11 @@ two single-threaded, `<stdio.h>`-free formatting modules:
 - **JSON Lines Formatting (`stats_json.{h,c}`)**: Owns
   `IREE_HAL_CORALNPU_STATS_SCHEMA` (`"coralnpu.stats.v1"`) and appends one
   single-line JSON record (`cycles.{total,kernel}`, `instret.kernel`,
-  `memory.{itcm,dtcm,heap,stack}`) into a caller-provided
-  `iree_string_builder_t`, omitting unset optional objects and keys, escaping
-  `"`, `\`, and bytes `< 0x20` as `\u%04x`, and fast-pathing empty
-  `iree_string_view_t` values before pointer arithmetic or `memcpy` to remain
-  UBSan-clean.
+  `memory.{itcm,dtcm,heap,stack}`, and optional `inst_mix` and `mem_traffic`)
+  into a caller-provided `iree_string_builder_t`, omitting unset optional
+  objects and keys, escaping `"`, `\`, and bytes `< 0x20` as `\u%04x`, and
+  fast-pathing empty `iree_string_view_t` values before pointer arithmetic or
+  `memcpy` to remain UBSan-clean.
 - **Pretty Summary Aggregation & Table Formatting (`stats_pretty.{h,c}`)**:
   `iree_hal_coralnpu_stats_pretty_t` keeps `iree_hal_coralnpu_stats_entry_t`
   opaque (since JSON mode streams directly without aggregating) and groups
@@ -178,26 +260,40 @@ two single-threaded, `<stdio.h>`-free formatting modules:
   order using zero-initializable monoidal accumulators and one internal merge
   helper shared between per-dispatch recording and the `(total)` row.
   `iree_hal_coralnpu_stats_pretty_format` guards empty string views and renders
-  a space-aligned table (or `"  (no dispatches)\n"` when empty) from a shared
-  column-width table. All four `cycles(*)` columns, `kcycles(total)`, and
-  `kinstret(total)` render iff every constituent dispatch reported the counter
-  (`count == dispatch_count`), leaving `cycles(avg/min/max)` blank on `(total)`;
-  `itcm(max)`, `data(max)`, `heap(max)`, and `stack(max)` render whenever
-  `count > 0`, appending `"!"` to `stack(max)` on overflow within the fixed
-  column width, and missing values render as `"-"`.
+  space-aligned tables with **dynamic data-driven column widths** and **two-row
+  grouped headers** (or `"  (no dispatches)\n"` when empty). Pass 1 computes
+  `(total)` and measures leaf widths across sub-headers and all cells (including
+  `"!"` on stack overflow). It then expands child widths across any group whose
+  span is narrower than `len(label) + 4` (`"- <label> -"`, with 1-space
+  intra-group and 2-space inter-group gaps) before formatting rows. The main
+  table groups `cycles` (`total`, `avg`, `min`, `max`), `kernel` (`cycles`,
+  `instret`), and `max (B)` (`itcm`, `data`, `heap`, `stack`). Two conditional
+  sub-tables appear below with 1-line caveats whenever at least one dispatch
+  reported that telemetry, each ending with a `(total)` row. `Instruction mix`
+  shows `total`, `zvt` (`mac`, `move`, `cfg`), `rvv` (`cmp`, `ld`, `st`, `cfg`),
+  `scalar` (`cmp`, `ld`, `st`, `oth`), and `executable::export`. `Memory traffic
+  in bytes` shows `rd` and `wr` columns for `itcm`, `dtcm`, `ddr`, and `other`,
+  plus `executable::export`. All four `cycles` columns, kernel `cycles`/
+  `instret`, `inst_mix` counts, and `mem_traffic` bytes render iff every
+  constituent dispatch reported the counter (`count == dispatch_count`), leaving
+  `cycles` `avg`/`min`/`max` blank on `(total)`. Memory and stack maxima render
+  whenever `count > 0`, appending `"!"` to `stack` on overflow, and missing
+  values render as `"-"`.
 - **Verification (`metrics/tests/runtime/`)**: Pure host C unit tests
-  (`stack_peak_test`, `stats_json_test`, `stats_pretty_test`, and
-  `stats_writer_test`) run in both Bazel (`cc_test` with `linkstatic = True` and
-  `tags = ["ci"]`) and CMake (`metrics/tests/runtime/CMakeLists.txt`, entered
-  from `build_tools/cmake/iree_runtime_plugin.cmake` when `IREE_BUILD_TESTS` is
+  (`inst_decode_test`, `stack_peak_test`, `stats_collector_test`,
+  `stats_json_test`, `stats_pretty_test`, and `stats_writer_test`) run in both
+  Bazel (`cc_test` with `linkstatic = True` and `tags = ["ci"]`) and CMake
+  (`metrics/tests/runtime/CMakeLists.txt`, entered from
+  `build_tools/cmake/iree_runtime_plugin.cmake` when `IREE_BUILD_TESTS` is
   enabled—without `EXCLUDE_FROM_ALL`, so tests build under both default `all`
   and `GROUP iree-test-deps`—with `LABELS "ci"` so tests inherit
   `third_party/iree`'s sanitizer and C11 toolchain flags while keeping
-  `metrics/tests/runtime/<test>` CTest names). The first three tests run
-  strictly in memory; `stats_writer_test` tests `fopen(..., "a")` emission via a
+  `metrics/tests/runtime/<test>` CTest names). The first five tests run strictly
+  in memory; `stats_writer_test` tests `fopen(..., "a")` emission via a
   self-cleaned `mkstemp` file in a verified `TEST_TMPDIR` or `/tmp`. End-to-end
-  Python MPACT integration tests (`stats_test`, `memory_test`) remain
-  Bazel-only.
+  Python MPACT integration tests (`stats_test`, `memory_test`) and the
+  single-process MPACT trace-reuse C++ test
+  (`tests/runtime/simulator_trace_reuse_test.cc`) remain Bazel-only.
 
 ---
 

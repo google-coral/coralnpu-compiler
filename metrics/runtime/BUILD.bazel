@@ -32,6 +32,15 @@ cc_library(
     hdrs = ["dispatch_stats.h"],
 )
 
+# Pure-C RISC-V RV32 / RVV / Zvt instruction encoding classifier.
+cc_library(
+    name = "inst_decode",
+    hdrs = ["inst_decode.h"],
+    deps = [
+        ":dispatch_stats",
+    ],
+)
+
 # Reads the memory layout of the firmware of a dispatch from its ELF.
 cc_library(
     name = "firmware_memory",
@@ -62,8 +71,13 @@ cc_library(
     name = "stats_collector",
     srcs = ["stats_collector.c"],
     hdrs = ["stats_collector.h"],
+    copts = select({
+        "//build_tools/bazel:fastbuild": ["-O2"],
+        "//conditions:default": [],
+    }),
     deps = [
         ":dispatch_stats",
+        ":inst_decode",
         ":stack_peak",
         "//crt:coralnpu_dispatch_hdrs",
         "//runtime/driver:run_hooks",

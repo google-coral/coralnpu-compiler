@@ -57,13 +57,16 @@ iree_status_t iree_hal_coralnpu_stats_pretty_record(
     const iree_hal_coralnpu_dispatch_stats_t *dispatch_stats,
     iree_status_code_t status_code);
 
-// Appends the human-readable summary table for |pretty| (heading, column
-// headers, per-export rows, and grand-total row, or "(no dispatches)" when
-// empty) to |out_builder|. |backend_name| appears in the table heading. All
-// four cycles(*) columns, kcycles(total), and kinstret(total) require every
-// dispatch of the row to report that counter, except the grand-total row leaves
-// cycles(avg), cycles(min), and cycles(max) blank (spaces). Memory and stack
-// maxima render whenever at least one dispatch reported them.
+// Appends the human-readable summary table(s) for |pretty| (heading, dynamic
+// data-driven column widths with two-row grouped column headers, per-export
+// rows, and grand-total row, or "(no dispatches)" when empty) to |out_builder|.
+// |backend_name| appears in the table heading. All four cycles columns,
+// kernel cycles/instret, instruction-mix totals, and memory-traffic totals
+// require every dispatch of the row to report that counter, except the
+// grand-total row leaves cycles avg/min/max blank (spaces). Memory and stack
+// maxima render whenever at least one dispatch reported them. Conditional
+// Instruction mix and Memory traffic sub-tables appear below the main table
+// only when at least one dispatch collected the corresponding telemetry.
 iree_status_t iree_hal_coralnpu_stats_pretty_format(
     iree_string_view_t backend_name,
     const iree_hal_coralnpu_stats_pretty_t *pretty,

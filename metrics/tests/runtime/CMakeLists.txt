@@ -26,6 +26,20 @@ include_directories("${CMAKE_CURRENT_SOURCE_DIR}/../../..")
 
 iree_cc_test(
   NAME
+    inst_decode_test
+  SRCS
+    "inst_decode_test.c"
+  DEPS
+    coralnpu_metrics_runtime::dispatch_stats
+    coralnpu_metrics_runtime::inst_decode
+  GROUP
+    iree-test-deps
+  LABELS
+    "ci"
+)
+
+iree_cc_test(
+  NAME
     stack_peak_test
   SRCS
     "stack_peak_test.c"
@@ -33,6 +47,22 @@ iree_cc_test(
     coralnpu_metrics_runtime::dispatch_stats
     coralnpu_metrics_runtime::stack_peak
     coralnpu_runtime::driver::run_hooks
+  GROUP
+    iree-test-deps
+  LABELS
+    "ci"
+)
+
+iree_cc_test(
+  NAME
+    stats_collector_test
+  SRCS
+    "stats_collector_test.c"
+  DEPS
+    coralnpu_metrics_runtime::dispatch_stats
+    coralnpu_metrics_runtime::stats_collector
+    coralnpu_runtime::driver::run_hooks
+    iree::base
   GROUP
     iree-test-deps
   LABELS

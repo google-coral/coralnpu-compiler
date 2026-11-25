@@ -11,8 +11,9 @@ workloads. Results are bit-identical:
 - Unmasked vector loads, stores and element-wise ops with vstart == 0
   write straight to the register buffers.
 - RiscVTop skips advancing the delay lines while the function and data
-  buffer ones are empty, and keeps a decode cache per ITCM .text image
-  across dispatches.
+  buffer ones are empty, keeps a decode cache per ITCM .text image
+  across dispatches, and invalidates all decode caches in
+  InvalidateDecodeCache().
 - RVLoad keeps its LoadContext on the stack.
 ---
 diff --git a/riscv/riscv_zvt_state.h b/riscv/riscv_zvt_state.h
@@ -202,7 +203,7 @@ diff --git a/riscv/riscv_zvt_instructions.cc b/riscv/riscv_zvt_instructions.cc
 diff --git a/riscv/riscv_top.h b/riscv/riscv_top.h
 --- a/riscv/riscv_top.h
 +++ b/riscv/riscv_top.h
-@@ -208,6 +208,10 @@
+@@ -211,6 +211,10 @@
    generic::DecoderInterface* rv_decoder_ = nullptr;
    // Decode cache, memory and memory watcher.
    generic::DecodeCache* rv_decode_cache_ = nullptr;
@@ -312,6 +313,17 @@ diff --git a/riscv/riscv_top.cc b/riscv/riscv_top.cc
    return length;
  }
  
+@@ -681,8 +727,8 @@
+     return absl::FailedPreconditionError(
+         "InvalidateDecodeCache: Core must be halted");
+   }
+-  if (rv_decode_cache_ != nullptr) {
+-    rv_decode_cache_->InvalidateAll();
++  for (auto* cache : decode_caches_) {
++    if (cache != nullptr) cache->InvalidateAll();
+   }
+   return absl::OkStatus();
+ }
 diff --git a/riscv/riscv_register.h b/riscv/riscv_register.h
 --- a/riscv/riscv_register.h
 +++ b/riscv/riscv_register.h
@@ -563,7 +575,7 @@ diff --git a/riscv/riscv_vector_memory_instructions.cc b/riscv/riscv_vector_memo
 diff --git a/riscv/riscv_instruction_helpers.h b/riscv/riscv_instruction_helpers.h
 --- a/riscv/riscv_instruction_helpers.h
 +++ b/riscv/riscv_instruction_helpers.h
-@@ -385,11 +385,10 @@
+@@ -386,11 +386,10 @@
    auto* value_db =
        instruction->state()->db_factory()->Allocate(sizeof(ValueType));
    value_db->set_latency(0);

@@ -14,8 +14,13 @@
  * limitations under the License.
  */
 
-#include "hw_sim/coralnpu_simulator.h"
 #include "runtime/sim/simulator_api.h"
+
+// CoralNPU hardware simulator:
+#include "hw_sim/coralnpu_simulator.h"
+
+// Standard library:
+#include <string>
 
 void coralnpu_simulator_destroy(coralnpu_simulator_t* sim) { delete sim; }
 
@@ -44,4 +49,30 @@ bool coralnpu_simulator_run(coralnpu_simulator_t* sim, uint32_t start_pc) {
 
 uint64_t coralnpu_simulator_get_cycle_count(coralnpu_simulator_t* sim) {
   return sim->GetCycleCount();
+}
+
+bool coralnpu_simulator_set_trace_callback(
+    coralnpu_simulator_t* sim, coralnpu_simulator_trace_fn_t callback,
+    void* user_data) {
+  if (!callback) {
+    return sim->SetTraceCallback(nullptr, /*disasm=*/false);
+  }
+  return sim->SetTraceCallback(
+      [callback, user_data](uint32_t pc, uint32_t instruction,
+                            std::string& /*disassembly*/) {
+        callback(user_data, pc, instruction);
+      },
+      /*disasm=*/false);
+}
+
+bool coralnpu_simulator_set_memory_access_callback(
+    coralnpu_simulator_t* sim, coralnpu_simulator_mem_access_fn_t callback,
+    void* user_data) {
+  if (!callback) {
+    return sim->SetMemoryAccessCallback(nullptr);
+  }
+  return sim->SetMemoryAccessCallback(
+      [callback, user_data](uint32_t address, uint32_t size, bool is_store) {
+        callback(user_data, address, size, is_store);
+      });
 }

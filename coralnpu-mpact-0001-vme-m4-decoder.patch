@@ -7,12 +7,12 @@ Wire CoralNPUM4State, the Zvt matrix state and CoralNPUM4UserDecoder
 into the hw_sim MPACT simulator (libcoralnpu_simulator_mpact.so) so it
 executes Zvt matrix instructions, and add the remaining Zfbfmin,
 Zvfbfmin, and Zvfbfwma bfloat16 instructions to CoralNPUM3/M4. Step on
-the calling thread instead of spawning one per run, and keep only the
-cycle and instruction counters. Define the Zvt v0.4 msetmtypei format,
-which the M4 decoder needs from mpact-riscv's riscv_zvt.bin_fmt, and
-size the matrix state to the CoralNPU tile edge (TE = VLEN / 8).
+the calling thread instead of spawning one per run, keep only the cycle
+and instruction counters, and size the matrix state to the CoralNPU tile
+edge (TE = VLEN / 8).
 ---
 diff --git a/sim/BUILD b/sim/BUILD
+index 163c110..c628dcd 100644
 --- a/sim/BUILD
 +++ b/sim/BUILD
 @@ -380,10 +380,13 @@ cc_library(
@@ -30,10 +30,10 @@ diff --git a/sim/BUILD b/sim/BUILD
          "@mpact-sim//mpact/sim/generic:core",
          "@mpact-sim//mpact/sim/generic:instruction",
 diff --git a/sim/coralnpu_m3.bin_fmt b/sim/coralnpu_m3.bin_fmt
+index 8684512..f60cdeb 100644
 --- a/sim/coralnpu_m3.bin_fmt
 +++ b/sim/coralnpu_m3.bin_fmt
-@@ -159,5 +159,14 @@ instruction group RiscVZve32fInst32[32] : Inst32Format {
- };
+@@ -160,4 +160,13 @@ instruction group RiscVZve32fInst32[32] : Inst32Format {
  
  instruction group RiscVZvfbfminInst32_M3[32] : Inst32Format {
    fcvt_bf16_s : RType : func7 == 0b010'0010, rs2 == 0b01000, opcode == 0b101'0011;
@@ -48,6 +48,7 @@ diff --git a/sim/coralnpu_m3.bin_fmt b/sim/coralnpu_m3.bin_fmt
 +  vfwmaccbf16_vf    : VArith : func6 == 0b111'011, func3 == 0b101, opcode == 0b101'0111;
  }
 diff --git a/sim/coralnpu_m3.isa b/sim/coralnpu_m3.isa
+index f17f280..ca49934 100644
 --- a/sim/coralnpu_m3.isa
 +++ b/sim/coralnpu_m3.isa
 @@ -347,11 +347,41 @@ slot riscv_zve32f {
@@ -93,6 +94,7 @@ diff --git a/sim/coralnpu_m3.isa b/sim/coralnpu_m3.isa
  }
  
 diff --git a/sim/coralnpu_m3_instructions.cc b/sim/coralnpu_m3_instructions.cc
+index 469b7c8..471ef2e 100644
 --- a/sim/coralnpu_m3_instructions.cc
 +++ b/sim/coralnpu_m3_instructions.cc
 @@ -18,13 +18,20 @@
@@ -397,13 +399,13 @@ diff --git a/sim/coralnpu_m3_instructions.cc b/sim/coralnpu_m3_instructions.cc
 +
  }  // namespace coralnpu::sim
 diff --git a/sim/coralnpu_m3_instructions.h b/sim/coralnpu_m3_instructions.h
+index de3ab62..a3c6bc4 100644
 --- a/sim/coralnpu_m3_instructions.h
 +++ b/sim/coralnpu_m3_instructions.h
-@@ -33,6 +33,16 @@ using ::mpact::sim::generic::Instruction;
- // Destination operand 0: floating point destination register.
+@@ -34,6 +34,16 @@ using ::mpact::sim::generic::Instruction;
  // Destination operand 1: fflags/fcsr destination register.
  void CoralNPUFcvtBf16S(Instruction* inst);
-+
+ 
 +// Remaining Zfbfmin, Zvfbfmin and Zvfbfwma instructions.
 +void CoralNPUFcvtSBf16(Instruction* inst);
 +void CoralNPUFlh(Instruction* inst);
@@ -413,36 +415,15 @@ diff --git a/sim/coralnpu_m3_instructions.h b/sim/coralnpu_m3_instructions.h
 +void CoralNPUVfncvtbf16ffw(Instruction* inst);
 +void CoralNPUVfwmaccbf16Vv(Instruction* inst);
 +void CoralNPUVfwmaccbf16Vf(Instruction* inst);
- 
++
  }  // namespace coralnpu::sim
  
+ #endif  // SIM_CORALNPU_M3_INSTRUCTIONS_H_
 diff --git a/sim/coralnpu_m4.bin_fmt b/sim/coralnpu_m4.bin_fmt
+index f07c04d..e8aa95c 100644
 --- a/sim/coralnpu_m4.bin_fmt
 +++ b/sim/coralnpu_m4.bin_fmt
-@@ -33,6 +33,22 @@ format VMatrix[32] : Inst32Format {
-     unsigned mtile[4] = mtd[4..1];
- };
- 
-+// Zvt v0.4 msetmtypei (mpact-riscv riscv_format32.bin_fmt); the CoralNPU
-+// decoders use their own base formats, so it is repeated here.
-+format MsetmtypeiFormat[32] : Inst32Format {
-+  fields:
-+    unsigned opc1[3];
-+    unsigned altfmt[1];
-+    unsigned opc2[3];
-+    unsigned vsew[2];
-+    unsigned opc3[3];
-+    unsigned opc4[3];
-+    unsigned mtwiden[2];
-+    unsigned func3[3];
-+    unsigned rd[5];
-+    unsigned opcode[7];
-+};
-+
- decoder CoralNPUM4 {
-   namespace coralnpu::sim::encoding_m4;
-   opcode_enum = "::coralnpu::sim::isa32_m4::OpcodeEnum";
-@@ -52,6 +68,7 @@ decoder CoralNPUM4 {
+@@ -69,6 +69,7 @@ decoder CoralNPUM4 {
      RiscVZbbImmInst32,
      RiscVPrivInst32,
      CoralNPUV2CustomInst32,
@@ -451,9 +432,10 @@ diff --git a/sim/coralnpu_m4.bin_fmt b/sim/coralnpu_m4.bin_fmt
    };
  };
 diff --git a/sim/hw_sim/BUILD b/sim/hw_sim/BUILD
+index 0b00603..62b4183 100644
 --- a/sim/hw_sim/BUILD
 +++ b/sim/hw_sim/BUILD
-@@ -28,14 +28,17 @@ cc_library(
+@@ -30,7 +30,8 @@ cc_library(
      linkstatic = True,
      deps = [
          ":coralnpu_simulator_headers",
@@ -462,20 +444,20 @@ diff --git a/sim/hw_sim/BUILD b/sim/hw_sim/BUILD
 +        "//sim:coralnpu_m4_user_decoder",
          "//sim:coralnpu_v2_state",
          "@abseil-cpp//absl/log",
-+        "@abseil-cpp//absl/log:check",
-         "@abseil-cpp//absl/status",
-         "@abseil-cpp//absl/strings",
+         "@abseil-cpp//absl/log:check",
+@@ -39,6 +40,7 @@ cc_library(
          "@com_google_mpact-riscv//riscv:riscv_fp_state",
          "@com_google_mpact-riscv//riscv:riscv_state",
          "@com_google_mpact-riscv//riscv:riscv_top",
 +        "@com_google_mpact-riscv//riscv:riscv_zvt_state",
          "@mpact-sim//mpact/sim/generic:core",
+         "@mpact-sim//mpact/sim/generic:core_debug_interface",
          "@mpact-sim//mpact/sim/generic:instruction",
-         "@mpact-sim//mpact/sim/util/memory",
 diff --git a/sim/hw_sim/mpact_simulator.cc b/sim/hw_sim/mpact_simulator.cc
+index d5aa121..8954ba5 100644
 --- a/sim/hw_sim/mpact_simulator.cc
 +++ b/sim/hw_sim/mpact_simulator.cc
-@@ -16,12 +16,16 @@
+@@ -16,10 +16,13 @@
  #include <cstddef>
  #include <cstdint>
  #include <iostream>
@@ -489,19 +471,16 @@ diff --git a/sim/hw_sim/mpact_simulator.cc b/sim/hw_sim/mpact_simulator.cc
 +#include "sim/coralnpu_m4_user_decoder.h"
  #include "sim/coralnpu_v2_state.h"
  #include "sim/hw_sim/coralnpu_simulator.h"
-+#include "absl/log/check.h"
- #include "absl/log/log.h"
- #include "absl/status/status.h"
- #include "absl/strings/str_cat.h"
-@@ -31,6 +35,7 @@
+ #include "absl/log/check.h"
+@@ -32,6 +35,7 @@
  #include "riscv/riscv_state.h"
  #include "riscv/riscv_top.h"
  #include "riscv/riscv_vector_state.h"
 +#include "riscv/riscv_zvt_state.h"
+ #include "mpact/sim/generic/core_debug_interface.h"
  #include "mpact/sim/generic/data_buffer.h"
  #include "mpact/sim/generic/decoder_interface.h"
- #include "mpact/sim/generic/instruction.h"
-@@ -366,6 +371,15 @@ class MpactSimulator final : public CoralNPUSimulator {
+@@ -406,6 +410,15 @@ class MpactSimulator final : public CoralNPUSimulator {
      }
      rv_state_.set_rv_fp(&rv_fp_state_);
      rv_state_.set_rv_vector(&rvv_state_);
@@ -517,7 +496,7 @@ diff --git a/sim/hw_sim/mpact_simulator.cc b/sim/hw_sim/mpact_simulator.cc
  
      // Configure the MISA (Machine ISA Register) with 0x40201120:
      // - Bit 30 (MXLEN = 32): 32-bit register width.
-@@ -376,7 +390,7 @@ class MpactSimulator final : public CoralNPUSimulator {
+@@ -416,7 +429,7 @@ class MpactSimulator final : public CoralNPUSimulator {
      rv_state_.misa()->Set(static_cast<uint32_t>(0x40201120));
  
      // Register a full-range memory region with Read/Write/Execute permissions.
@@ -526,7 +505,7 @@ diff --git a/sim/hw_sim/mpact_simulator.cc b/sim/hw_sim/mpact_simulator.cc
      // decoded load/store instructions. Since this simulator wrapper maps memory
      // dynamically without registering explicit regions (using
      // FlatDemandMemory), we must allow all accesses to prevent permission fault
-@@ -430,7 +444,8 @@ class MpactSimulator final : public CoralNPUSimulator {
+@@ -470,7 +483,8 @@ class MpactSimulator final : public CoralNPUSimulator {
                  << ", mcause=0x" << mcause << ", mepc=0x" << mepc << " ("
                  << mepc_disasm << ")"
                  << ", mtval=0x" << mtval << ", vtype=0x" << vtype << ", vl=0x"
@@ -536,7 +515,7 @@ diff --git a/sim/hw_sim/mpact_simulator.cc b/sim/hw_sim/mpact_simulator.cc
        // As on the RTL, ebreak is a usage fault: it sets mcause and mtval (not
        // mepc) and halts the core with the fault bit set.
        if (rv_state_.mcause()) rv_state_.mcause()->Set(kMcauseUsageFault);
-@@ -476,10 +491,11 @@ class MpactSimulator final : public CoralNPUSimulator {
+@@ -516,10 +530,11 @@ class MpactSimulator final : public CoralNPUSimulator {
    ObserverState observer_state_;
    ::mpact::sim::util::FlatDemandMemory memory_;
    DmaMemoryWrapper dma_memory_;
@@ -550,10 +529,10 @@ diff --git a/sim/hw_sim/mpact_simulator.cc b/sim/hw_sim/mpact_simulator.cc
    ObservingDecoder observing_decoder_;
    ::mpact::sim::riscv::RiscVTop rv_top_;
    // The status of the core, as in the status register of the RTL: mpause
-@@ -535,22 +551,25 @@ void MpactSimulator::Run(uint32_t start_addr) {
- }
+@@ -589,22 +604,25 @@ bool MpactSimulator::WaitForTermination(int timeout) {
+     observing_decoder_.ResetCachedState();
+   }
  
- bool MpactSimulator::WaitForTermination(int timeout) {
 +  // Step on the calling thread: Run() + Wait() spawn a thread per dispatch.
    observer_state_.core_running = true;
 -  auto status = rv_top_.Run();
@@ -568,9 +547,9 @@ diff --git a/sim/hw_sim/mpact_simulator.cc b/sim/hw_sim/mpact_simulator.cc
 +    if (!status.ok() || !reason.ok()) {
 +      observer_state_.core_running = false;
 +      run_failed_ = true;
-+      LOG(ERROR) << "Simulator run failed: "
-+                 << (!status.ok() ? status.status() : reason.status())
-+                        .message();
++      LOG(ERROR)
++          << "Simulator run failed: "
++          << (!status.ok() ? status.status() : reason.status()).message();
 +      return false;
 +    }
 +    if (*reason !=

@@ -34,10 +34,13 @@ IREE_FLAG(string, coralnpu_stats_file, "",
           "'-' writes to stdout. Output is appended to an existing file. "
           "Overridden by CORALNPU_STATS_FILE unless set.");
 
-IREE_FLAG(string, coralnpu_stats_collect, "",
-          "Comma-separated opt-in collectors of --coralnpu_stats_format: "
-          "stack (the peak stack use of each dispatch; slow on Verilator). "
-          "Overridden by CORALNPU_STATS_COLLECT unless set.");
+IREE_FLAG(
+    string, coralnpu_stats_collect, "",
+    "Comma-separated opt-in collectors of --coralnpu_stats_format: "
+    "stack (peak stack use; slow on Verilator), inst (whole-dispatch dynamic "
+    "instruction mix on tracing simulators), mem (whole-dispatch core data "
+    "byte traffic by region on tracing simulators). Overridden by "
+    "CORALNPU_STATS_COLLECT unless set.");
 
 // Returns |flag|, or the environment variable |env_name| if it is set and
 // |flag| has its default value |default_value|; the same rule as the

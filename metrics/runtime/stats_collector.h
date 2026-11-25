@@ -37,20 +37,26 @@ typedef struct iree_hal_coralnpu_stats_collector_t {
   iree_hal_coralnpu_dispatch_stats_t stats;
   // The cycle counter of the core when the run started.
   uint64_t cycle_start;
+  // Opt-in IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_* bits requested for this
+  // dispatch (FIELD_STACK_PEAK, FIELD_INST_MIX, FIELD_MEM_TRAFFIC).
+  uint32_t collect_fields;
   // Whether |stats.memory| has the layout of the firmware ELF.
   bool has_memory;
-  // Whether the peak stack use is requested, whether the stack was painted to
-  // measure it, and the painted memory.
-  bool measure_stack;
+  // Whether the stack was painted in before_run to scan in after_run, and the
+  // painted memory.
   bool stack_painted;
   iree_hal_coralnpu_stack_paint_t stack_paint;
+  // DDR window copied from iree_hal_coralnpu_run_t in before_run for
+  // classifying memory accesses.
+  uint32_t ddr_start;
+  uint32_t ddr_size;
 } iree_hal_coralnpu_stats_collector_t;
 
 // Initializes |out_collector| with no statistics. |collect_fields| has the
 // opt-in IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_* bits to collect besides the
-// fields that the collector always collects; only
-// IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_STACK_PEAK is opt-in. |memory| is the
-// memory layout of the firmware ELF, or NULL if the ELF has none.
+// always-collected fields: FIELD_STACK_PEAK, FIELD_INST_MIX, and
+// FIELD_MEM_TRAFFIC. |memory| is the memory layout of the firmware ELF, or
+// NULL if the ELF has none.
 void iree_hal_coralnpu_stats_collector_initialize(
     uint32_t collect_fields, const iree_hal_coralnpu_memory_stats_t *memory,
     iree_hal_coralnpu_stats_collector_t *out_collector);

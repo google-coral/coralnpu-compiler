@@ -91,6 +91,48 @@ static iree_status_t append_json_memory(
   return iree_string_builder_append_cstring(b, "}}");
 }
 
+// Appends the `,"inst_mix":{...}` object.
+static iree_status_t append_json_inst_mix(
+    iree_string_builder_t *b, const iree_hal_coralnpu_inst_mix_t *mix) {
+  const uint64_t *c = mix->counts;
+  return iree_string_builder_append_format(
+      b,
+      ",\"inst_mix\":{\"zvt\":{\"mac\":%" PRIu64 ",\"move\":%" PRIu64
+      ",\"config\":%" PRIu64 "},\"rvv\":{\"compute\":%" PRIu64
+      ",\"load\":%" PRIu64 ",\"store\":%" PRIu64 ",\"config\":%" PRIu64
+      "},\"scalar\":{\"compute\":%" PRIu64 ",\"load\":%" PRIu64
+      ",\"store\":%" PRIu64 ",\"other\":%" PRIu64 "}}",
+      c[IREE_HAL_CORALNPU_INST_ZVT_MAC], c[IREE_HAL_CORALNPU_INST_ZVT_MOVE],
+      c[IREE_HAL_CORALNPU_INST_ZVT_CONFIG],
+      c[IREE_HAL_CORALNPU_INST_RVV_COMPUTE], c[IREE_HAL_CORALNPU_INST_RVV_LOAD],
+      c[IREE_HAL_CORALNPU_INST_RVV_STORE], c[IREE_HAL_CORALNPU_INST_RVV_CONFIG],
+      c[IREE_HAL_CORALNPU_INST_SCALAR_COMPUTE],
+      c[IREE_HAL_CORALNPU_INST_SCALAR_LOAD],
+      c[IREE_HAL_CORALNPU_INST_SCALAR_STORE],
+      c[IREE_HAL_CORALNPU_INST_SCALAR_OTHER]);
+}
+
+// Appends the `,"mem_traffic":{...}` object.
+static iree_status_t append_json_mem_traffic(
+    iree_string_builder_t *b, const iree_hal_coralnpu_mem_traffic_t *mem) {
+  const iree_hal_coralnpu_mem_region_traffic_t *r = mem->regions;
+  return iree_string_builder_append_format(
+      b,
+      ",\"mem_traffic\":{\"itcm\":{\"read_bytes\":%" PRIu64
+      ",\"write_bytes\":%" PRIu64 "},\"dtcm\":{\"read_bytes\":%" PRIu64
+      ",\"write_bytes\":%" PRIu64 "},\"ddr\":{\"read_bytes\":%" PRIu64
+      ",\"write_bytes\":%" PRIu64 "},\"other\":{\"read_bytes\":%" PRIu64
+      ",\"write_bytes\":%" PRIu64 "}}",
+      r[IREE_HAL_CORALNPU_MEM_REGION_ITCM].read_bytes,
+      r[IREE_HAL_CORALNPU_MEM_REGION_ITCM].write_bytes,
+      r[IREE_HAL_CORALNPU_MEM_REGION_DTCM].read_bytes,
+      r[IREE_HAL_CORALNPU_MEM_REGION_DTCM].write_bytes,
+      r[IREE_HAL_CORALNPU_MEM_REGION_DDR].read_bytes,
+      r[IREE_HAL_CORALNPU_MEM_REGION_DDR].write_bytes,
+      r[IREE_HAL_CORALNPU_MEM_REGION_OTHER].read_bytes,
+      r[IREE_HAL_CORALNPU_MEM_REGION_OTHER].write_bytes);
+}
+
 iree_status_t iree_hal_coralnpu_stats_format_json_record(
     iree_string_view_t backend_name,
     const iree_hal_coralnpu_dispatch_info_t *info,
@@ -148,6 +190,17 @@ iree_status_t iree_hal_coralnpu_stats_format_json_record(
         b, &dispatch_stats->memory,
         iree_all_bits_set(valid,
                           IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_STACK_PEAK)));
+  }
+
+  if (iree_all_bits_set(valid,
+                        IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_INST_MIX)) {
+    IREE_RETURN_IF_ERROR(append_json_inst_mix(b, &dispatch_stats->inst_mix));
+  }
+
+  if (iree_all_bits_set(valid,
+                        IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_MEM_TRAFFIC)) {
+    IREE_RETURN_IF_ERROR(
+        append_json_mem_traffic(b, &dispatch_stats->mem_traffic));
   }
 
   return iree_string_builder_append_cstring(b, "}\n");

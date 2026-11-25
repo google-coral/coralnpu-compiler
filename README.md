@@ -533,7 +533,12 @@ report statistics about each CoralNPU dispatch:
   to it. Empty (the default) writes to stderr, and `-` writes to stdout.
 - `--coralnpu_stats_collect=<list>`: comma-separated opt-in collectors. `stack`
   measures the peak stack use of each dispatch by painting the firmware stack
-  before the run and scanning it after; this is slow on Verilator.
+  before the run and scanning it after (slow on Verilator). `inst` collects
+  whole-dispatch dynamic Zvt, RVV, and scalar instruction-mix counts, and `mem`
+  collects whole-dispatch core data byte traffic across ITCM, DTCM, DDR, and
+  `other` (excluding instruction fetches and DMA transfers); both `inst` and
+  `mem` are active on tracing-capable simulators (MPACT) and silently omitted on
+  non-tracing backends (Verilator, Spike, FPGA).
 
 Where the flags cannot be passed (e.g. the Python bindings), set
 `CORALNPU_STATS_FORMAT`, `CORALNPU_STATS_FILE` and `CORALNPU_STATS_COLLECT`

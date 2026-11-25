@@ -47,6 +47,10 @@ cc_library(
         ":linux_x86_64": ["simulator_api.h"],
         "//conditions:default": [],
     }),
+    copts = select({
+        "//build_tools/bazel:fastbuild": ["-O2"],
+        "//conditions:default": [],
+    }),
     deps = [
         "@coralnpu_hw//hw_sim:coralnpu_simulator_headers",
     ],

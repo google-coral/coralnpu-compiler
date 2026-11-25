@@ -77,6 +77,18 @@ py_test(
 )
 
 cc_test(
+    name = "inst_decode_test",
+    srcs = ["inst_decode_test.c"],
+    # --config=release hides the symbols of the shared libraries.
+    linkstatic = True,
+    tags = ["ci"],
+    deps = [
+        "//metrics/runtime:dispatch_stats",
+        "//metrics/runtime:inst_decode",
+    ],
+)
+
+cc_test(
     name = "stack_peak_test",
     srcs = ["stack_peak_test.c"],
     # --config=release hides the symbols of the shared libraries.
@@ -86,6 +98,21 @@ cc_test(
         "//metrics/runtime:dispatch_stats",
         "//metrics/runtime:stack_peak",
         "//runtime/driver:run_hooks",
+    ],
+)
+
+cc_test(
+    name = "stats_collector_test",
+    srcs = ["stats_collector_test.c"],
+    # --config=release hides the symbols of the shared libraries.
+    linkstatic = True,
+    tags = ["ci"],
+    deps = [
+        "//crt:coralnpu_dispatch_hdrs",
+        "//metrics/runtime:dispatch_stats",
+        "//metrics/runtime:stats_collector",
+        "//runtime/driver:run_hooks",
+        "@iree_core//runtime/src/iree/base",
     ],
 )
 

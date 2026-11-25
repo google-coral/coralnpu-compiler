@@ -19,6 +19,7 @@
 
 #include "runtime/sim/simulator_api.h"
 #include "runtime/sim/simulator_inline.h"
+#include "tests/runtime/test_utils.h"
 
 // IREE:
 #include "iree/base/api.h"
@@ -28,7 +29,6 @@
 #include <cinttypes>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <vector>
 
 namespace {
@@ -44,29 +44,6 @@ constexpr uint32_t kPageSize =
     IREE_HAL_EXECUTABLE_WORKGROUP_LOCAL_MEMORY_PAGE_SIZE;
 static_assert(kPageSize == 4096,
               "6-page max / 7-page overflow assumes 4 KB pages in 32 KB DTCM");
-
-// Reads a file into memory, or exits on error.
-std::vector<uint8_t> ReadFile(const char* path) {
-  FILE* f = std::fopen(path, "rb");
-  if (f == nullptr) {
-    std::perror(path);
-    std::exit(2);
-  }
-  std::fseek(f, 0, SEEK_END);
-  long n = std::ftell(f);
-  if (n < 0) {
-    std::perror(path);
-    std::exit(2);
-  }
-  std::fseek(f, 0, SEEK_SET);
-  std::vector<uint8_t> buf(static_cast<size_t>(n));
-  if (std::fread(buf.data(), 1, buf.size(), f) != buf.size()) {
-    std::fprintf(stderr, "short read: %s\n", path);
-    std::exit(2);
-  }
-  std::fclose(f);
-  return buf;
-}
 
 // Runs export 0 on |sim| with |local_memory_size| bytes of local memory.
 iree_status_t IssueDispatch(coralnpu_simulator_t* sim,
@@ -170,7 +147,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "usage: %s <elf>\n", argv[0]);
     return 2;
   }
-  std::vector<uint8_t> image = ReadFile(argv[1]);
+  std::vector<uint8_t> image = coralnpu::runtime_test::ReadFile(argv[1]);
 
   coralnpu_simulator_t* sim = coralnpu_simulator_mpact_create();
   if (sim == nullptr) {

@@ -175,7 +175,7 @@ git_override(
 bazel_dep(name = "mpact-riscv", version = "1.0.1")
 git_override(
     module_name = "mpact-riscv",
-    commit = "ef756043dc7513f2208419e282ed54000b4b4d47",
+    commit = "3351913edacf2d1d0255190b00b9902a9552debe",
     patch_strip = 1,
     patches = [
         "//:mpact-riscv-0001-round-vector-fp-to-int-converts.patch",
@@ -189,7 +189,7 @@ git_override(
 bazel_dep(name = "coralnpu_mpact", version = "0.0.1")
 git_override(
     module_name = "coralnpu_mpact",
-    commit = "704b28ce126debd2d951f9c3b36704080d75dc60",
+    commit = "0b9e64a0eaed694f77de9a4cf7580eeead8cdb44",
     patch_cmds = [
         "echo 'module(name = \"coralnpu_mpact\", version = \"0.0.1\")' > MODULE.bazel",
         "echo 'bazel_dep(name = \"rules_cc\", version = \"0.2.27\")' >> MODULE.bazel",
@@ -201,13 +201,11 @@ git_override(
         # decoder_gen resolves .isa/.bin_fmt includes from the execroot; C++ ones use riscv/.
         "sed -i 's|^#include .external/com_google_mpact-riscv/|#include \"external/mpact-riscv+/|' sim/*.isa sim/*.bin_fmt",
         "sed -i 's|external/com_google_mpact-riscv/riscv/|riscv/|g' sim/*.isa sim/*.bin_fmt",
-        "sed -i '1i package(default_visibility = [\"//visibility:public\"])' sim/hw_sim/BUILD",
     ],
     patch_strip = 1,
     patches = [
         "//:coralnpu-mpact-0001-vme-m4-decoder.patch",
-        "//:coralnpu-mpact-0002-vfmerge-vf-frs1.patch",
-        "//:coralnpu-mpact-0003-dma-core.patch",
+        "//:coralnpu-mpact-0002-dma-core.patch",
     ],
     remote = "https://github.com/google-coral/coralnpu-mpact.git",
 )

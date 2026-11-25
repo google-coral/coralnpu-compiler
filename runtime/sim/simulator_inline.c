@@ -43,6 +43,22 @@ static void iree_hal_coralnpu_simulator_write_mem(void* self, uint32_t address,
                                size);
 }
 
+// Installs or clears the instruction-trace callback on |self| for run hooks.
+static bool iree_hal_coralnpu_simulator_set_trace_callback(
+    void* self, iree_hal_coralnpu_trace_callback_fn_t callback,
+    void* user_data) {
+  return coralnpu_simulator_set_trace_callback((coralnpu_simulator_t*)self,
+                                               callback, user_data);
+}
+
+// Installs or clears the core memory-access callback on |self| for run hooks.
+static bool iree_hal_coralnpu_simulator_set_memory_access_callback(
+    void* self, iree_hal_coralnpu_memory_access_callback_fn_t callback,
+    void* user_data) {
+  return coralnpu_simulator_set_memory_access_callback(
+      (coralnpu_simulator_t*)self, callback, user_data);
+}
+
 // Returns the access of the run hooks to the core of |sim|.
 static iree_hal_coralnpu_core_access_t iree_hal_coralnpu_simulator_core_access(
     coralnpu_simulator_t* sim) {
@@ -51,6 +67,9 @@ static iree_hal_coralnpu_core_access_t iree_hal_coralnpu_simulator_core_access(
       .cycle_count = iree_hal_coralnpu_simulator_cycle_count,
       .read_mem = iree_hal_coralnpu_simulator_read_mem,
       .write_mem = iree_hal_coralnpu_simulator_write_mem,
+      .set_trace_callback = iree_hal_coralnpu_simulator_set_trace_callback,
+      .set_memory_access_callback =
+          iree_hal_coralnpu_simulator_set_memory_access_callback,
   };
   return core;
 }
@@ -321,9 +340,17 @@ iree_status_t iree_hal_simulator_issue_dispatch_inline(
       .core = iree_hal_coralnpu_simulator_core_access(sim),
       .dispatch_request_addr = elf_layout.dispatch_request_addr,
       .heap_cursor = heap_cursor,
+      .ddr_start = IREE_HAL_CORALNPU_DDR_START,
+      .ddr_size = IREE_HAL_CORALNPU_DDR_END - IREE_HAL_CORALNPU_DDR_START,
   };
   if (hooks && hooks->before_run) hooks->before_run(hooks->self, &run);
   const bool halted = coralnpu_simulator_run(sim, elf_layout.start_pc);
+  // Clear callbacks registered by before_run immediately after the core stops
+  // so collector pointers never dangle across reused simulator instances.
+  coralnpu_simulator_set_trace_callback(sim, /*callback=*/NULL,
+                                        /*user_data=*/NULL);
+  coralnpu_simulator_set_memory_access_callback(sim, /*callback=*/NULL,
+                                                /*user_data=*/NULL);
   run.halted = halted;
   if (hooks && hooks->after_run) hooks->after_run(hooks->self, &run);
   if (!halted) {
