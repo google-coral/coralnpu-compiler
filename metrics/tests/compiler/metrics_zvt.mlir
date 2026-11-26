@@ -27,22 +27,26 @@
 // The 32x32 vector tile is a 2x2 grid of 16x16 Zvt tiles.
 // CHECK-LABEL: CoralNPU Metrics: matmul_f32_dispatch_0
 // CHECK:         tile_grid: {{.*}}"vector":[32,32,1],{{.*}}"zvt_grid":[2,2]}
+// CHECK-NEXT:    work: {"gemms":[{"acc_bits":32,"b":1,"dtype":"f32","k":128,"m":64,"n":96}],"read_bytes":81920,"write_bytes":24576}
 // CHECK-NEXT:    zvt: {"candidate":true,"lowered":true}
 
 // With K = 1, the result of the contraction also feeds the store of the tile.
 // CHECK-LABEL: CoralNPU Metrics: matmul_k1_dispatch_0
 // CHECK:         tile_grid: {"dtcm":[16,16,1],"loops":[16,16,1],"op":"linalg.matmul","vector":[16,16,1],"workgroup":[16,16,1]}
+// CHECK-NEXT:    work: {"gemms":[{"acc_bits":32,"b":1,"dtype":"f32","k":1,"m":16,"n":16}],"read_bytes":128,"write_bytes":1024}
 // CHECK-NEXT:    zvt: {"candidate":true,"lowered":false}
 
 // i32 x i32 -> i32 is not a Zvt type.
 // CHECK-LABEL: CoralNPU Metrics: matmul_i32_dispatch_0
 // CHECK:         tile_grid: {{.*}}"vector":[2,16,1],"workgroup":[16,16,16]}
+// CHECK-NEXT:    work: {"gemms":[{"acc_bits":32,"b":1,"dtype":"i32","k":16,"m":16,"n":16}],"read_bytes":2048,"write_bytes":1024}
 // CHECK-NEXT:    zvt: {"candidate":false,"lowered":false}
 
 // A fused non-widening input producer prevents the Zvt unit from loading the
 // inputs directly.
 // CHECK-LABEL: CoralNPU Metrics: matmul_fused_input_dispatch_0
 // CHECK:         tile_grid: {"dtcm":[16,16,16],"loops":[16,16,16],"op":"linalg.matmul","vector":[4,16,1],"workgroup":[16,16,16]}
+// CHECK-NEXT:    work: {"gemms":[{"acc_bits":32,"b":1,"dtype":"f32","k":16,"m":16,"n":16}],"read_bytes":1280,"write_bytes":1024}
 // CHECK-NEXT:    zvt: {"candidate":true,"lowered":false}
 
 // CHECK-REMARKS:      --- !Missed
@@ -66,6 +70,7 @@
 // 4x16x1 RVV tile has no inner K loop for a partial Zvt tile.
 // CHECK-SMALL-LABEL: CoralNPU Metrics: matmul_f32_dispatch_0
 // CHECK-SMALL:         tile_grid: {"dtcm":[4,16,1],"loops":[64,96,128],"op":"linalg.matmul","vector":[4,16,1],"workgroup":[4,16,128]}
+// CHECK-SMALL-NEXT:    work: {"gemms":[{"acc_bits":32,"b":1,"dtype":"f32","k":128,"m":64,"n":96}],"read_bytes":81920,"write_bytes":24576}
 // CHECK-SMALL-NEXT:    zvt: {"candidate":true,"lowered":false}
 
 // CHECK-SMALL-REMARKS:      Pass: 'coralnpu-zvt:dtcm-tiling'

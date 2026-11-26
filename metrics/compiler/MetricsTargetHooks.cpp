@@ -19,6 +19,7 @@
 #include "metrics/compiler/MetricsBundle.h"
 #include "metrics/compiler/MetricsElf.h"
 #include "metrics/compiler/RecordTileGridPass.h"
+#include "metrics/compiler/RecordWorkPass.h"
 #include "metrics/compiler/RecordZvtLoweringPass.h"
 
 // IREE:
@@ -182,6 +183,7 @@ class MetricsTargetHooks final : public CoralNPUTargetHooks {
   // Adds the passes that record the per-dispatch facts of the configuration.
   void addConfigurationPasses(OpPassManager &funcPassManager) override {
     funcPassManager.addPass(createRecordTileGridPass());
+    funcPassManager.addPass(createRecordWorkPass());
   }
 
   // Adds the pass that records whether the matrix codegen used Zvt.
@@ -233,6 +235,7 @@ class MetricsTargetHooks final : public CoralNPUTargetHooks {
 
 void registerMetricsPasses() {
   registerRecordTileGridPass();
+  registerRecordWorkPass();
   registerRecordZvtLoweringPass();
 }
 

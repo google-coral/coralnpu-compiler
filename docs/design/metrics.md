@@ -314,7 +314,7 @@ pipelines, or generated code:
    Called at the end of `CoralNPUTargetBackend::buildConfigurationPassPipeline`
    after `createLLVMCPUSelectLoweringStrategyPass()` and
    `createCoralNPUTileSizeSelectionDTCMPass(dtcmOptions)`. Schedules
-   `RecordTileGridPass` on `FunctionOpInterface`.
+   `RecordTileGridPass` and `RecordWorkPass` on `FunctionOpInterface`.
 2. **`addPostMatrixCodegenPasses(OpPassManager &funcPassManager)`**:
    Called in `CoralNPUTargetBackend::buildTranslationPassPipeline` inside
    `beforeLowerToLLVMHook` right after `createCoralNPUMatrixCodegenPass()`.
@@ -340,6 +340,7 @@ flowchart LR
     subgraph Config["buildConfigurationPassPipeline"]
       Strat["MaterializeUserConfigs +<br/>LLVMCPUSelectLoweringStrategy"] --> DTCM["CoralNPUTileSizeSelectionDTCM<br/>(+ remarkZvtMissed)"]
       DTCM --> TilePass["RecordTileGridPass<br/>(coralnpu.metrics: tile_grid, zvt.candidate)"]
+      TilePass --> WorkPass["RecordWorkPass<br/>(coralnpu.metrics: work)"]
     end
     subgraph Trans["buildTranslationPassPipeline (beforeLowerToLLVMHook)"]
       MatCodegen["CoralNPUMatrixCodegen<br/>(+ remarkZvtMissed)"] --> ZvtPass["RecordZvtLoweringPass<br/>(coralnpu.metrics: zvt.lowered, update zvt_grid)"]
@@ -393,6 +394,72 @@ flowchart LR
   `zvt = {candidate: true/false}` via `isZvtMatrixContraction` and, for any
   candidate, `tile_grid.zvt_grid = [ceil(M_vec / 16), ceil(N_vec / 16)]` via
   `getZvtMNLoops` (including `[1, 1]` for partial $< 16 \times 16$ tiles).
+- **Static Dispatch Work Recording (`RecordWorkPass.{h,cpp}`)**:
+  Records target-agnostic algorithmic work and logical boundary I/O in
+  `coralnpu.metrics.work` (`{read_bytes, write_bytes, gemms?, vector_ops?}`)
+  with zero hardware-rate or ISA assumptions. Host tools derive aggregate
+  `macs`, `other`, `io_B`, and `ops/B` from these normalized atoms:
+  - *Logical Boundary I/O*: Walks post-bufferization
+    `IREE::Codegen::LoadFromBufferOp` and `StoreToBufferOp` (since
+    `BufferizeDispatchTensorLoadStorePass` runs earlier in configuration), plus
+    bufferized `linalg::LinalgOp` ops (`hasPureBufferSemantics()`, emitted by
+    `BufferizeCopyOnlyDispatchesPass`) whose DPS `memref` operands trace via
+    `iree_compiler::getSourceSubspanMemref` to
+    `IREE::HAL::InterfaceBindingSubspanOp`. Inline constants from
+    `bufferization.to_buffer` are excluded, unused loads are skipped, sliced
+    `memref.subview` shapes are preserved, and read-modify-write bindings count
+    on both reads and writes. Every counted tensor must have a static shape
+    (`hasStaticShape()`) and an integer, float, or `IndexType` (32-bit RV32)
+    element type; byte counts round up via `divideCeil(bits, 8)` so sub-byte
+    types never truncate to zero.
+  - *Zero-Work Relayouts & Casts*: Walks every compute op via
+    `iree_compiler::getComputeOps`, validating static shapes and loop ranges via
+    read-only `LinalgOp::hasDynamicShape()`, `getStaticLoopRanges()`, and
+    `ShapedType::hasStaticShape()` (avoiding `TilingInterface::getIterationDomain`
+    IR mutation). Non-Linalg tensor relayouts (`tensor.{expand_shape,`
+    `collapse_shape,extract_slice,pad}`, `linalg.{pack,unpack}`,
+    `iree_linalg_ext.{map_load,map_store}`), `linalg.fill`, and cast-only or
+    single-input value-preserving `linalg::LinalgOp` ops contribute zero compute
+    work.
+  - *Contractions & Convolutions (`gemms`)*: Gates both contractions and
+    convolutions on a float or integer MAC body (`numInputs >= 2`,
+    `numInits == 1`, `yield(add(acc, mul(...)))`, with only domain-matching
+    casts, constants, and integer zero-point `subi` ops), positive-coefficient
+    zero-offset linear LHS maps (rejecting constant shifts, subtractions, and
+    floor/ceil/mod), and projected-permutation RHS, extra-input, and output
+    maps. Rather than invoking
+    `inferContractionDims` and `inferConvolutionDims`, a single loop partitions
+    every dimension `d` by `(iteratorType, inLhs, inRhs, inOut)` via
+    `AffineMap::isFunctionOfDim(d)`—uniformly handling contractions, standard,
+    strided `1x1`/`1xK`, grouped, and depthwise (`n = 1`) convolutions,
+    `vecmat`, `dot`, and 3/4-input quantized ops (routing unpaired reductions
+    and broadcast outputs to `vector_ops`):
+
+    | Dim | Role          | Contraction | Convolution                 |
+    | :-- | :------------ | :---------- | :-------------------------- |
+    | `b` | `A ∩ B ∩ C`   | `batch`     | `depth` (`G` or depthwise)  |
+    | `m` | `(A ∩ C) \ B` | `m`         | `batch ∪ outputImage`       |
+    | `n` | `(B ∩ C) \ A` | `n`         | `outputChannel`             |
+    | `k` | `(A ∩ B) \ C` | `k`         | `filterLoop ∪ inputChannel` |
+
+  - *Input `dtype` & `acc_bits`*: `dtype` prints the canonical MLIR positive-width
+    integer/float spelling (`"f32"`, `"bf16"`, `"i8"`, `"i16"`, `"i32"`). One
+    peeler walks non-Linalg relayouts, value-preserving single-input parallel
+    Linalg ops, and at most one elementwise widening producer (`extf`, `extsi`,
+    or `extui`, leaving `arith.sitofp` unpeeled), picking the wider input type;
+    `acc_bits` records the init element bitwidth.
+  - *Remaining Ops (`vector_ops`)*: Other `linalg::LinalgOp` ops (elementwise,
+    reductions, pooling) skip `CastOpInterface`, `OpTrait::ConstantLike`, and
+    dead body ops, bucketing each remaining op by its widest operand/result
+    bitwidth into `{"8", "16", "32"}` (`<= 8` -> `"8"`, `<= 16` -> `"16"`,
+    `> 16`/float/`index` -> `"32"`). Empty `gemms` or `vector_ops` keys are
+    omitted.
+  - *Fail-Closed Omission*: Omits `work` on multi-block functions, dynamic
+    shapes or loop ranges, loop-nested loads/stores or compute ops, live
+    unbufferized non-memref HAL binding subspans, nested regions inside Linalg
+    bodies, bufferized non-Linalg relayout ops, raw `memref.copy`,
+    non-integer/float GEMM operands, unsupported non-Linalg compute ops, or
+    empty functions with neither I/O nor compute ops.
 - **Post-Matrix-Codegen Zvt Lowering Check (`RecordZvtLoweringPass.{h,cpp}`)**:
   Walks `LLVM::InlineAsmOp` operations in the function after
   `CoralNPUMatrixCodegenPass`, checks `containsZvtMatmulMnemonic`
@@ -427,6 +494,19 @@ flowchart LR
   Keeping `RecordZvtLoweringPass` in `metrics/compiler/` avoids coupling
   `compiler/Transforms/CoralNPUMatrixCodegen.cpp` to `metrics/compiler/` and
   directly verifies that Zvt inline assembly was emitted into the IR.
+- **Why emit target-agnostic work atoms in C++ rather than pre-computed cycle
+  lower bounds?**
+  Keeping `RecordWorkPass` free of hardware rates (`TE`, `TK`, `PROCESS_DELAY`,
+  RVV pipe counts, and memory bus bandwidth) keeps the entire hardware-rate
+  model in host reporting tools (§3). Offline tuning of ideal hardware rates or
+  sustained FPGA DDR4 bandwidth requires zero compiler rebuilds or lit-test
+  churn, while `gemms` shape tuples preserve the 2D/3D tile geometry needed for
+  Zvt tile quantization without leaking ISA names into `coralnpu.metrics.v1`.
+- **Why keep `RecordWorkPass` separate from `RecordTileGridPass`?**
+  `RecordTileGridPass` exits early on dispatches without a tiled root op (such
+  as pure copies or fills) and inspects only `rootOp`, whereas `RecordWorkPass`
+  walks all fused compute ops and boundary loads/stores so copy-only dispatches
+  still emit logical I/O bytes and memory lower bounds.
 
 ---
 

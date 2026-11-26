@@ -111,6 +111,36 @@ iree_cc_library(
   PUBLIC
 )
 
+# Records the static work and logical boundary I/O of each dispatch after the
+# configuration pipeline.
+iree_cc_library(
+  NAME
+    RecordWorkPass
+  HDRS
+    "RecordWorkPass.h"
+  SRCS
+    "RecordWorkPass.cpp"
+  INCLUDES
+    "${CMAKE_SOURCE_DIR}"
+  DEPS
+    ::MetricsAttr
+    iree::compiler::Codegen::Dialect::Codegen::IR::IREECodegenDialect
+    iree::compiler::Codegen::Utils
+    iree::compiler::Dialect::HAL::IR
+    iree::compiler::Dialect::LinalgExt::IR
+    LLVMSupport
+    MLIRArithDialect
+    MLIRCastInterfaces
+    MLIRFunctionInterfaces
+    MLIRIR
+    MLIRLinalgDialect
+    MLIRMemRefDialect
+    MLIRPass
+    MLIRSupport
+    MLIRTensorDialect
+  PUBLIC
+)
+
 # Records whether the matrix codegen lowered each dispatch to Zvt.
 iree_cc_library(
   NAME
@@ -149,6 +179,7 @@ iree_cc_library(
     ::MetricsElf
     ::MetricsOptions
     ::RecordTileGridPass
+    ::RecordWorkPass
     ::RecordZvtLoweringPass
     coralnpu_compiler::Target::TargetHooks
     coralnpu_compiler::Target::Utils

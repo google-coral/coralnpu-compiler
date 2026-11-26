@@ -89,6 +89,32 @@ cc_library(
     ],
 )
 
+# Records the static work and logical boundary I/O of each dispatch after the
+# configuration pipeline.
+cc_library(
+    name = "RecordWorkPass",
+    srcs = ["RecordWorkPass.cpp"],
+    hdrs = ["RecordWorkPass.h"],
+    deps = [
+        ":MetricsAttr",
+        "@iree_core//compiler/src/iree/compiler/Codegen/Dialect/Codegen/IR:IREECodegenDialect",
+        "@iree_core//compiler/src/iree/compiler/Codegen/Utils",
+        "@iree_core//compiler/src/iree/compiler/Dialect/HAL/IR",
+        "@iree_core//compiler/src/iree/compiler/Dialect/LinalgExt/IR",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:ArithDialect",
+        "@llvm-project//mlir:CastInterfaces",
+        "@llvm-project//mlir:FunctionInterfaces",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:LinalgDialect",
+        "@llvm-project//mlir:LinalgInterfaces",
+        "@llvm-project//mlir:MemRefDialect",
+        "@llvm-project//mlir:Pass",
+        "@llvm-project//mlir:Support",
+        "@llvm-project//mlir:TensorDialect",
+    ],
+)
+
 # Records whether the matrix codegen lowered each dispatch to Zvt.
 cc_library(
     name = "RecordZvtLoweringPass",
@@ -117,6 +143,7 @@ cc_library(
         ":MetricsElf",
         ":MetricsOptions",
         ":RecordTileGridPass",
+        ":RecordWorkPass",
         ":RecordZvtLoweringPass",
         "//compiler/Target:TargetHooks",
         "//compiler/Target:Utils",

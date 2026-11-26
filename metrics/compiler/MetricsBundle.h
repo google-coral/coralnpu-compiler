@@ -49,6 +49,8 @@ namespace mlir::coralnpu_compiler {
 //               follow, sorted by key (MetricsAttr.h):
 //               tile_grid  {op, loops[], workgroup[], dtcm[], vector[],
 //                          zvt_grid[]} (RecordTileGridPass.h)
+//               work       {read_bytes, write_bytes, gemms[], vector_ops{}}
+//                          (RecordWorkPass.h)
 //               zvt        {candidate, lowered} (RecordTileGridPass.h,
 //                          RecordZvtLoweringPass.h)
 //   elf         {size_bytes, regions, sections[]}: MetricsElfInfo
