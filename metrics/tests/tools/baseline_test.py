@@ -294,11 +294,24 @@ class BaselineTest(unittest.TestCase):
   def test_fixture_completeness_against_metric_rules(self):
     """Verifies METRIC_RULES + explicit exclusions cover every report.v1 leaf."""
     # Build a canonical report covering every leaf emitted by
-    # report.build_report().
-    bundles = [
-        _make_bundle("exe",
-                     [_make_dispatch("matmul", candidate=True, lowered=True)])
-    ]
+    # report.build_report(), including static work and derived roofline leaves.
+    dispatch_spec = _make_dispatch("matmul", candidate=True, lowered=True)
+    dispatch_spec["work"] = {
+        "read_bytes": 12416,
+        "write_bytes": 2048,
+        "gemms": [{
+            "dtype": "f32",
+            "acc_bits": 32,
+            "b": 1,
+            "m": 16,
+            "n": 32,
+            "k": 64
+        }],
+        "vector_ops": {
+            "32": 1024
+        },
+    }
+    bundles = [_make_bundle("exe", [dispatch_spec])]
     records = [
         _make_record("exe",
                      "matmul",
@@ -328,11 +341,22 @@ class BaselineTest(unittest.TestCase):
         target_rules | target_excluded,
     )
 
-    # Dispatch static leaves (excluding identity keys and runs subtree).
+    # Dispatch static leaves (excluding identity keys, work/lower_bound, and
+    # runs subtree).
     dispatch = dict(full_report["dispatches"][0])
     run = dispatch.pop("runs")["mpact"]
     dispatch_rules = _collect_leaf_paths(baseline.METRIC_RULES["dispatch"])
-    dispatch_excluded = {"executable", "name", "in_bundle"}
+    dispatch_excluded = {
+        "executable",
+        "name",
+        "in_bundle",
+        "work.ops.macs",
+        "work.ops.other",
+        "work.io.read_bytes",
+        "work.io.write_bytes",
+        "lower_bound.compute_cycles",
+        "lower_bound.mem_cycles",
+    }
     self.assertEqual(
         _collect_leaf_paths(dispatch),
         dispatch_rules | dispatch_excluded,
@@ -363,8 +387,21 @@ class BaselineTest(unittest.TestCase):
         "mem_traffic.other.read_bytes",
         "mem_traffic.other.write_bytes",
         "memory.stack_overflow",
+        "cpi",
+        "macs_per_cycle",
+        "slowdown.compute",
+        "slowdown.compute_mem",
     }
     self.assertEqual(_collect_leaf_paths(run), run_rules | run_excluded)
+
+    # Verify extracted baseline drops work, lower_bound, and derived run ratios.
+    extracted = baseline.extract_baseline(full_report)
+    base_dispatch = extracted["dispatches"][0]
+    self.assertNotIn("work", base_dispatch)
+    self.assertNotIn("lower_bound", base_dispatch)
+    base_run = base_dispatch["runs"]["mpact"]
+    for dropped in ("cpi", "macs_per_cycle", "slowdown"):
+      self.assertNotIn(dropped, base_run)
 
   def test_ddr_ratchet_and_unratcheted_inst_mix_and_tcm_traffic(self):
     """Tests DDR byte <= ratcheting while ignoring inst_mix and ITCM/DTCM/other."""

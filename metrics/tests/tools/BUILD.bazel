@@ -20,6 +20,15 @@ package(
 )
 
 py_test(
+    name = "roofline_test",
+    srcs = ["roofline_test.py"],
+    tags = ["ci"],
+    deps = [
+        "//metrics/tools:roofline_lib",
+    ],
+)
+
+py_test(
     name = "report_test",
     srcs = ["report_test.py"],
     tags = ["ci"],

@@ -29,6 +29,12 @@ from metrics.tools import workload_report
 _TARGET = {"triple": "riscv32", "vlen": 128, "zvt": True, "dtcm_kb": 32}
 
 
+def _section_table(markdown, heading):
+  """Returns the fenced code-block lines under `## <heading>` in |markdown|."""
+  return (markdown.split(f"## {heading}\n")[1].split("```\n")[1].split("\n```")
+          [0].splitlines())
+
+
 def make_bundle(executable, dispatches, itcm_used=1000, dtcm_used=100):
   """Returns a compiler metrics bundle of |executable|.
 
@@ -295,12 +301,14 @@ class ReportTest(unittest.TestCase):
         "- Static Zvt rate: 1 of 2 Zvt candidates lowered to Zvt "
         "(50.0%)\n", text)
     self.assertIn(
-        "- mpact: 1 dispatch runs, 0 failed, 100 cycles, 80 in the kernels\n",
-        text)
+        "- mpact: 1 dispatch runs, 0 failed, 100 cycles (80 kernel, 20.0% "
+        "launch), CPI 1.14, 100.0% Zvt kernel cycles\n", text)
     self.assertIn("- Firmware: up to 2000 bytes of ITCM and 150 bytes of DTCM",
                   text)
-    for section in ("## Dispatches", "## Tile grid"):
+    for section in ("## Dispatches", "## Tile grid",
+                    "## Throughput & lower bounds"):
       self.assertIn(section, text)
+    self.assertNotIn("## Static work", text)
     self.assertNotIn("## Executables", text)
     self.assertNotIn("## Instruction mix", text)
     self.assertNotIn("## Memory traffic", text)
@@ -313,15 +321,15 @@ class ReportTest(unittest.TestCase):
                   if line.split()[:len(prefix)] == list(prefix))
 
     self.assertEqual(row("lowered", "mpact"), [
-        "lowered", "mpact", "1", "0", "100", "80", "70", "2000", "150", "4096",
-        "1024!", "yes"
+        "lowered", "mpact", "1", "0", "100", "80", "20.0%", "70", "2000", "150",
+        "4096", "1024!", "yes"
     ])
     # Dispatches that did not run have n/a runtime columns, static itcm/data,
     # and merged zvt status ("yes/no" when candidate != lowered, "no" when both
     # are False).
-    self.assertEqual(row("missed", "n/a"), ["missed"] + ["n/a"] * 6 +
+    self.assertEqual(row("missed", "n/a"), ["missed"] + ["n/a"] * 7 +
                      ["2000", "150", "n/a", "n/a", "yes/no"])
-    self.assertEqual(row("rvv", "n/a"), ["rvv"] + ["n/a"] * 6 +
+    self.assertEqual(row("rvv", "n/a"), ["rvv"] + ["n/a"] * 7 +
                      ["2000", "150", "n/a", "n/a", "no"])
     self.assertEqual(row("lowered", "linalg.matmul"), [
         "lowered", "linalg.matmul", "64x96x128", "64x96x128", "64x96x128",
@@ -501,17 +509,17 @@ class ReportTest(unittest.TestCase):
 
     text = report.format_pretty(merged)
     self.assertIn(
-        "- mpact: 3 dispatch runs, 0 failed, 470 cycles, 340 in the kernels\n",
-        text)
+        "- mpact: 3 dispatch runs, 0 failed, 470 cycles (340 kernel, 27.7% "
+        "launch), 91.2% Zvt kernel cycles\n", text)
     self.assertIn(
-        "- spike: 1 dispatch runs, 0 failed, 420 cycles, 310 in the kernels\n",
-        text)
+        "- spike: 1 dispatch runs, 0 failed, 420 cycles (310 kernel, 26.2% "
+        "launch), 100.0% Zvt kernel cycles\n", text)
     self.assertIn(
-        "- verilator: 1 dispatch runs, 0 failed, 900 cycles, 700 in the "
-        "kernels\n", text)
+        "- verilator: 1 dispatch runs, 0 failed, 900 cycles (700 kernel, "
+        "22.2% launch), 100.0% Zvt kernel cycles\n", text)
     self.assertIn(
-        "- fpga: 1 dispatch runs, 0 failed, n/a cycles, 700 in the kernels\n",
-        text)
+        "- fpga: 1 dispatch runs, 0 failed, n/a cycles, 700 in the kernels, "
+        "100.0% Zvt kernel cycles\n", text)
 
     # Grouped tables render with width-floor banners, filter out non-tracing
     # backends and unrun dispatches, and show "n/a" on incomplete rows.
@@ -1041,6 +1049,382 @@ class ReportTest(unittest.TestCase):
       with self.assertRaises(ValueError):
         report.load_bundles([tmp, os.path.join(tmp, "a.metrics.json")])
     self.assertEqual([bundle["executable"] for bundle in bundles], ["a", "b"])
+
+  def test_roofline_tables_launch_share_compile_only_and_multi_sim(self):
+    """Tests Static work, Throughput & lower bounds, launch %, and compile-only."""
+    bundle = make_bundle("exe", [
+        ("matmul", True, True),
+        ("copy_op", False, False),
+        ("unrun_op", False, False),
+    ])
+    bundle["dispatches"][0]["work"] = {
+        "read_bytes":
+            81920,
+        "write_bytes":
+            24576,
+        "gemms": [{
+            "dtype": "f32",
+            "acc_bits": 32,
+            "b": 1,
+            "m": 64,
+            "n": 96,
+            "k": 128
+        }],
+    }
+    bundle["dispatches"][1]["work"] = {
+        "read_bytes": 1024,
+        "write_bytes": 1024,
+    }
+    # Zero-I/O dispatch tests ops/B == n/a while still emitting work.
+    bundle["dispatches"][2]["work"] = {
+        "read_bytes": 0,
+        "write_bytes": 0,
+        "vector_ops": {
+            "32": 16
+        },
+    }
+
+    # 1. Compile-only bundle: emits Static work bullet/table, omits Throughput.
+    compile_only = report.build_report([bundle], [])
+    compile_text = report.format_pretty(compile_only)
+    self.assertIn(
+        "- Static Zvt rate: 1 of 1 Zvt candidates lowered to Zvt "
+        "(100.0%, 100.0% of candidate MACs)\n", compile_text)
+    self.assertIn(
+        "- Static work: 786432 MACs, 16 other ops, 108544 B I/O "
+        "(14.49 ops/B); lower bound: 12290 comp, 6784 mem cycles\n",
+        compile_text)
+    self.assertIn("## Static work", compile_text)
+    self.assertIn("peak 16x16xTK matrix tiles, 2x RVV pipes, 16 B/cycle DBus",
+                  compile_text)
+    self.assertNotIn("## Throughput & lower bounds", compile_text)
+    work_code = _section_table(compile_text, "Static work")
+    self.assertEqual(
+        work_code,
+        [
+            "          ---- ops ----                 - lower bound -",
+            "dispatch  macs    other  io_B    ops/B  comp     mem",
+            "matmul    786432  0      106496  14.77  12288    6656",
+            "copy_op   0       0      2048    0.00   0        128",
+            "unrun_op  0       16     0       n/a    2        0",
+        ],
+    )
+
+    # 2. Multi-simulator runs: uniform metrics on mpact, verilator, fpga;
+    #    0.0% launch when total == kernel; n/a launch on fpga and failed runs;
+    #    sim without any throughput metric (missing kernel cycles) filtered out.
+    records = [
+        make_record("exe",
+                    "matmul",
+                    simulator="mpact",
+                    cycles={
+                        "total": 6250,
+                        "kernel": 6030
+                    },
+                    instret={"kernel": 6025}),
+        make_record("exe",
+                    "copy_op",
+                    simulator="mpact",
+                    cycles={
+                        "total": 256,
+                        "kernel": 256
+                    },
+                    instret={"kernel": 256}),
+        make_record("exe",
+                    "matmul",
+                    simulator="verilator",
+                    cycles={
+                        "total": 18900,
+                        "kernel": 18680
+                    },
+                    instret={"kernel": 6025}),
+        # Failed run on verilator for copy_op with both total and kernel cycles
+        # -> n/a launch (via failures guard) and n/a throughput.
+        make_record("exe",
+                    "copy_op",
+                    code="INTERNAL",
+                    simulator="verilator",
+                    cycles={
+                        "total": 40,
+                        "kernel": 20
+                    }),
+        make_record("exe",
+                    "matmul",
+                    simulator="fpga",
+                    cycles={"kernel": 18680},
+                    instret={"kernel": 6025}),
+        # Simulator with no kernel cycles produces no throughput metrics and is
+        # excluded from ## Throughput & lower bounds.
+        make_record("exe",
+                    "matmul",
+                    simulator="empty_sim",
+                    cycles={"total": 50}),
+    ]
+    merged = report.build_report([bundle], records)
+    text = report.format_pretty(merged)
+
+    self.assertIn(
+        "- mpact: 2 dispatch runs, 0 failed, 6506 cycles (6286 kernel, 3.4% "
+        "launch), CPI 1.00, 125.11 MAC/cyc, 100.0% Zvt MACs, 95.9% Zvt "
+        "kernel cycles; slowdown 0.51x comp, 0.33x comp+mem\n", text)
+    # Verilator had a failed run -> falls back to old cycle text and omits ratios.
+    self.assertIn(
+        "- verilator: 2 dispatch runs, 1 failed, 18940 cycles, 18700 in the "
+        "kernels\n", text)
+    # FPGA lacks cycles.total -> falls back to n/a cycles while keeping ratios.
+    self.assertIn(
+        "- fpga: 1 dispatch runs, 0 failed, n/a cycles, 18680 in the kernels, "
+        "CPI 3.10, 42.10 MAC/cyc, 100.0% Zvt MACs, 100.0% Zvt kernel cycles; "
+        "slowdown 1.52x comp, 0.99x comp+mem\n", text)
+
+    # Verify launch % cells in ## Dispatches (3.5%, 0.0%, n/a on failed/fpga).
+    disp_lines = _section_table(text, "Dispatches")
+    by_key = {
+        (line.split()[0], line.split()[1]): line.split()
+        for line in disp_lines[1:]
+    }
+    self.assertEqual(by_key[("matmul", "mpact")][6], "3.5%")
+    self.assertEqual(by_key[("copy_op", "mpact")][6], "0.0%")
+    self.assertEqual(by_key[("copy_op", "verilator")][6], "n/a")
+    self.assertEqual(by_key[("matmul", "fpga")][6], "n/a")
+    self.assertEqual(by_key[("unrun_op", "n/a")][6], "n/a")
+
+    # Verify ## Throughput & lower bounds filtering and formatting.
+    tp_code = _section_table(text, "Throughput & lower bounds")
+    self.assertEqual(
+        tp_code,
+        [
+            "                                    -- slowdown ---",
+            "dispatch  simulator  mac/cyc  cpi   comp   comp+mem",
+            "matmul    mpact      130.42   1.00  0.49x  0.32x",
+            "matmul    verilator  42.10    3.10  1.52x  0.99x",
+            "matmul    fpga       42.10    3.10  1.52x  0.99x",
+            "copy_op   mpact      n/a      1.00  n/a    2.00x",
+            "copy_op   verilator  n/a      n/a   n/a    n/a",
+        ],
+    )
+
+  def test_invalid_vlen_and_unknown_work_keys_keep_work_omit_lower_bound(self):
+    """Tests bad vlen and unknown work keys independently omit lower_bound."""
+    valid_work = {
+        "read_bytes": 64,
+        "write_bytes": 64,
+        "gemms": [{
+            "dtype": "f32",
+            "acc_bits": 32,
+            "b": 1,
+            "m": 8,
+            "n": 8,
+            "k": 8
+        }],
+        "vector_ops": {
+            "32": 4
+        },
+    }
+    unknown_keys_work = {
+        "read_bytes": 64,
+        "write_bytes": 64,
+        "gemms": [{
+            "dtype": "f8E4M3FN",
+            "acc_bits": 32,
+            "b": 1,
+            "m": 8,
+            "n": 8,
+            "k": 8
+        }],
+        "vector_ops": {
+            "math_exp": 4
+        },
+    }
+    rec = make_record("exe",
+                      "d",
+                      cycles={
+                          "total": 200,
+                          "kernel": 100
+                      },
+                      instret={"kernel": 100})
+
+    # Subcase 1: bool vlen with valid work.
+    # Subcase 2: valid vlen=128 with unknown dtype & vector_ops bucket key.
+    for target, raw_work in (
+        (dict(_TARGET, vlen=True), valid_work),
+        (dict(_TARGET), unknown_keys_work),
+    ):
+      bundle = make_bundle("exe", [("d", True, True)])
+      bundle["target"] = target
+      bundle["dispatches"][0]["work"] = raw_work
+      merged = report.build_report([bundle], [rec])
+      dispatch = merged["dispatches"][0]
+      self.assertEqual(dispatch["work"]["ops"], {"macs": 512, "other": 4})
+      self.assertNotIn("lower_bound", dispatch)
+      self.assertNotIn("lower_bound", merged["summary"])
+      run = dispatch["runs"]["mpact"]
+      self.assertEqual(run["macs_per_cycle"], 5.12)
+      self.assertEqual(run["cpi"], 1.0)
+      self.assertNotIn("slowdown", run)
+      mpact_sum = merged["summary"]["simulators"]["mpact"]
+      self.assertEqual(mpact_sum["macs_per_cycle"], 5.12)
+      self.assertNotIn("slowdown", mpact_sum)
+      text = report.format_pretty(merged)
+      self.assertIn(
+          "- Static work: 512 MACs, 4 other ops, 128 B I/O (8.03 ops/B)\n",
+          text)
+      self.assertNotIn("lower bound:", text)
+      work_rows = _section_table(text, "Static work")
+      self.assertEqual(work_rows[-1].split(),
+                       ["d", "512", "4", "128", "8.03", "n/a", "n/a"])
+
+    # Static work caption adapts to target.vlen and target.zvt (and stays
+    # generic when target.vlen is invalid).
+    for target_override, expected_caption in (
+        (dict(_TARGET, vlen=256, zvt=True),
+         "right: peak 32x32xTK matrix tiles, 2x RVV pipes, 32 B/cycle DBus"),
+        (dict(_TARGET, vlen=128,
+              zvt=False), "right: 2x RVV pipes, 16 B/cycle DBus"),
+        (dict(_TARGET, vlen=True),
+         "Per run: compiler IR work (left) and ideal cycle lower bounds "
+         "(right)."),
+    ):
+      bundle = make_bundle("exe", [("d", False, False)])
+      bundle["target"] = target_override
+      bundle["dispatches"][0]["work"] = valid_work
+      caption_text = report.format_pretty(report.build_report([bundle], []))
+      self.assertIn(expected_caption, caption_text)
+
+  def test_launch_share_edge_cases_and_partial_work_table(self):
+    """Tests zero total cycles, kernel > total clamp, multi-run sums, partial work."""
+    bundle = make_bundle("exe", [
+        ("multi", True, True),
+        ("clamped", False, False),
+        ("zero_tot", False, False),
+    ])
+    # Only `multi` carries work -> Static work renders `multi` only while
+    # summary.work / summary.lower_bound / summary.simulators.mpact.slowdown omit.
+    bundle["dispatches"][0]["work"] = {
+        "read_bytes":
+            64,
+        "write_bytes":
+            64,
+        "gemms": [{
+            "dtype": "f32",
+            "acc_bits": 32,
+            "b": 1,
+            "m": 8,
+            "n": 8,
+            "k": 8
+        }],
+    }
+    records = [
+        # Two runs whose cycles_per_run truncate (101+101)//2=101,
+        # (90+91)//2=90, whereas exact sum launch is (202-181)/202 = 10.4%.
+        make_record("exe",
+                    "multi",
+                    cycles={
+                        "total": 101,
+                        "kernel": 90
+                    },
+                    instret={"kernel": 90}),
+        make_record("exe",
+                    "multi",
+                    cycles={
+                        "total": 101,
+                        "kernel": 91
+                    },
+                    instret={"kernel": 91}),
+        # kernel > total clamps launch share to 0.0%.
+        make_record("exe",
+                    "clamped",
+                    cycles={
+                        "total": 100,
+                        "kernel": 120
+                    },
+                    instret={"kernel": 100}),
+        # total == 0 -> n/a launch share.
+        make_record("exe",
+                    "zero_tot",
+                    cycles={
+                        "total": 0,
+                        "kernel": 0
+                    },
+                    instret={"kernel": 0}),
+    ]
+    merged = report.build_report([bundle], records)
+    self.assertNotIn("work", merged["summary"])
+    self.assertNotIn("lower_bound", merged["summary"])
+    text = report.format_pretty(merged)
+    self.assertNotIn("- Static work:", text)
+    disp_lines = _section_table(text, "Dispatches")
+    by_name = {line.split()[0]: line.split() for line in disp_lines[1:]}
+    self.assertEqual(by_name["multi"][6], "10.4%")
+    self.assertEqual(by_name["clamped"][6], "0.0%")
+    self.assertEqual(by_name["zero_tot"][6], "n/a")
+    work_lines = _section_table(text, "Static work")
+    self.assertEqual([line.split()[0] for line in work_lines[2:]], ["multi"])
+
+    # Unbundled runtime dispatch alongside a bundled Zvt dispatch omits
+    # workload zvt, macs_per_cycle, and slowdown while keeping per-dispatch
+    # metrics on the bundled dispatch and workload CPI.
+    unbundled_bundle = make_bundle("exe", [("bundled", True, True)])
+    unbundled_bundle["dispatches"][0]["work"] = {
+        "read_bytes":
+            64,
+        "write_bytes":
+            64,
+        "gemms": [{
+            "dtype": "f32",
+            "acc_bits": 32,
+            "b": 1,
+            "m": 8,
+            "n": 8,
+            "k": 8
+        }],
+    }
+    unbundled_report = report.build_report(
+        [unbundled_bundle],
+        [
+            make_record("exe",
+                        "bundled",
+                        cycles={
+                            "total": 120,
+                            "kernel": 100
+                        },
+                        instret={"kernel": 100}),
+            make_record("other",
+                        "unbundled_op",
+                        cycles={
+                            "total": 80,
+                            "kernel": 60
+                        },
+                        instret={"kernel": 60}),
+        ],
+    )
+    bundled_run = unbundled_report["dispatches"][0]["runs"]["mpact"]
+    self.assertEqual(bundled_run["macs_per_cycle"], 5.12)
+    self.assertIn("slowdown", bundled_run)
+    mpact_sum = unbundled_report["summary"]["simulators"]["mpact"]
+    self.assertEqual(mpact_sum["cpi"], 1.0)
+    for omitted in ("zvt", "macs_per_cycle", "slowdown"):
+      self.assertNotIn(omitted, mpact_sum)
+
+  def test_main_resolves_relative_paths_against_build_working_directory(self):
+    """Tests report.main resolves relative CLI paths via BUILD_WORKING_DIRECTORY."""
+    with tempfile.TemporaryDirectory() as tmp:
+      with open(os.path.join(tmp, "b.metrics.json"), "w") as f:
+        json.dump(make_bundle("a", [("d", True, True)]), f)
+      with open(os.path.join(tmp, "s.jsonl"), "w") as f:
+        f.write(json.dumps(make_record("a", "d")) + "\n")
+      with mock.patch.dict(os.environ, {"BUILD_WORKING_DIRECTORY": tmp}):
+        code = report.main([
+            "--compiler-metrics=b.metrics.json",
+            "--runtime-stats=s.jsonl",
+            "--format=json",
+            "--output=out.json",
+        ])
+      self.assertEqual(code, 0)
+      with open(os.path.join(tmp, "out.json")) as f:
+        doc = json.load(f)
+      self.assertEqual(doc["schema"], "coralnpu.report.v1")
+      self.assertEqual(doc["simulators"], ["mpact"])
 
 
 if __name__ == "__main__":

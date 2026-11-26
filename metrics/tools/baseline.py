@@ -563,18 +563,10 @@ def format_diff(result):
   return "".join(out)
 
 
-def _resolve_cli_path(path):
-  """Resolves a relative CLI |path| against BUILD_WORKING_DIRECTORY under bazel run."""
-  if os.path.isabs(path):
-    return path
-  working_dir = os.environ.get("BUILD_WORKING_DIRECTORY")
-  return os.path.join(working_dir, path) if working_dir else path
-
-
 def _run_diff(args):
   """Executes the `diff` subcommand and returns exit status 0, 1, or 2."""
-  before_path = _resolve_cli_path(args.before)
-  after_path = _resolve_cli_path(args.after)
+  before_path = report.resolve_cli_path(args.before)
+  after_path = report.resolve_cli_path(args.after)
   try:
     before_doc = load_document(before_path, (SCHEMA, _REPORT_SCHEMA))
     after_doc = load_document(after_path, (SCHEMA, _REPORT_SCHEMA))
@@ -608,7 +600,7 @@ def _run_diff(args):
 
 def _run_update(args):
   """Executes the `update` subcommand and returns exit status 0, 1, or 2."""
-  report_path = _resolve_cli_path(args.report)
+  report_path = report.resolve_cli_path(args.report)
   try:
     report_doc = load_document(report_path, (_REPORT_SCHEMA,))
   except (OSError, ValueError) as e:
@@ -627,7 +619,7 @@ def _run_update(args):
     sys.stdout.write(new_text)
     return 0
 
-  output_path = _resolve_cli_path(args.output)
+  output_path = report.resolve_cli_path(args.output)
   diff_text = None
   if os.path.exists(output_path):
     try:

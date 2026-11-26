@@ -119,7 +119,7 @@ simulators, computing trivial display values (`io_B`, `ops/B`, `launch` `%`) in
   replace redundant `mem`/`roof` columns while exposing overlap.
 - **Gate Zvt per dtype via `target.cpu_features` (`+zvt*mm`)**: Adds
   feature-string parsing for custom profiles; coarse `target.zvt` stays simpler
-  and documents the custom-profile / Verilator-FPGA `i16` RTL caveat.
+  and documents the custom-profile caveat.
 - **Restrict Zvt to `acc_bits == 32` or encode zero-point limits**: Hides
   compiler rewrite headroom (`i32` accumulation + truncation, zero-point
   splitting). Keeping `acc_bits` internal fixes the `4x` RVV error on quantized
@@ -169,7 +169,7 @@ simulators, computing trivial display values (`io_B`, `ops/B`, `launch` `%`) in
 
 ### CL 2b — Lower-Bounds Module, Workload Reports & Archive
 
-- [ ] **Step 2 (`metrics/tools/{roofline.py,report.py,baseline.py,`
+- [x] **Step 2 (`metrics/tools/{roofline.py,report.py,baseline.py,`
   `BUILD.bazel}`)**: Implement `roofline.py` (`//metrics/tools:roofline_lib`,
   with an inline comment citing `zvt_pe_array.sv` for M-stripmining), add
   `deps = [":roofline_lib"]` to `:report_lib` and `:report`, share
@@ -177,7 +177,7 @@ simulators, computing trivial display values (`io_B`, `ops/B`, `launch` `%`) in
   `cpi`, `macs_per_cycle`, `slowdown`, weighted Zvt metrics, `## Dispatches`
   `launch` `%`, `## Static work`, and `## Throughput & lower bounds` into
   `report.py` per [metrics.md §3.2](../metrics.md).
-- [ ] **CL 2b Tests, Doc & Archive Sync
+- [x] **CL 2b Tests, Doc & Archive Sync
   (`metrics/tests/tools/{roofline_test.py,report_test.py,baseline_test.py,`
   `BUILD.bazel}`, `metrics/README.md`, `docs/design/{metrics,INDEX}.md`)**:
   - *Positive*: Unit-test `roofline.py` (Zvt `f32`/`bf16`/`i16`/`i8`, symmetric
@@ -222,13 +222,13 @@ simulators, computing trivial display values (`io_B`, `ops/B`, `launch` `%`) in
 
 ## 4. Follow-Up Items (`metrics.md` TODOs / Buganizer `2161972`)
 
-- [ ] **Transcendental and Division Op Weights** (`metrics.md` |
+- [x] **Transcendental and Division Op Weights** (`metrics.md` |
   `metrics/compiler/RecordWorkPass.cpp`, `metrics/tools/roofline.py`): Bucket
   `math.*` transcendentals and `div`/`sqrt` separately in `work.vector_ops` for
   optional software-approximation weights without rebuilding compiler bundles.
-- [ ] **Optional MPACT Telemetry Cross-Check Ratios** (`metrics.md` |
+- [x] **Optional MPACT Telemetry Cross-Check Ratios** (`metrics.md` |
   `metrics/tools/roofline.py`, `metrics/tools/report.py`): Revisit DDR
   amplification and Zvt tile-op ratios once larger Track 5 models land.
-- [ ] **Calibrated FPGA DDR4 Memory-Bound Override** (`metrics.md` |
+- [x] **Calibrated FPGA DDR4 Memory-Bound Override** (`metrics.md` |
   `metrics/tools/roofline.py`, `metrics/tools/report.py`): Add an offline
   bandwidth override once Track 4 #10 measures sustained Nexus FPGA DDR4 rates.

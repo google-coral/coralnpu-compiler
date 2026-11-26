@@ -4,12 +4,12 @@ This directory holds the code that measures how CoralNPU runs a workload. The
 compiler (`compiler/`), the runtime (`runtime/`) and the firmware (`crt/`) keep
 only generic hooks, and the code here implements them.
 
-| Directory   | Content                                                                        |
-| ----------- | ------------------------------------------------------------------------------ |
-| `compiler/` | Per-executable metrics bundle (`--coralnpu-dump-metrics-format`).              |
-| `runtime/`  | Per-dispatch execution statistics (`--coralnpu_stats_format`).                 |
-| `tools/`    | Workload report (`report.py`) and presubmit baseline checks (`baseline.py`).   |
-| `tests/`    | Tests of the metrics.                                                          |
+| Directory   | Content                                                                                                              |
+| ----------- | -------------------------------------------------------------------------------------------------------------------- |
+| `compiler/` | Per-executable metrics bundle (`--coralnpu-dump-metrics-format`).                                                    |
+| `runtime/`  | Per-dispatch execution statistics (`--coralnpu_stats_format`).                                                       |
+| `tools/`    | Workload report (`report.py`), roofline lower bounds (`roofline.py`), and presubmit baseline checks (`baseline.py`). |
+| `tests/`    | Tests of the metrics.                                                                                                |
 
 The dependencies go one way: the metrics code depends on the hook interfaces
 of the core code, for example `//runtime/driver:run_hooks`, and the core code
@@ -26,14 +26,19 @@ The workload report (`metrics/tools/report.py`) merges the compiler metrics
 bundles and the runtime statistics of a workload, and reports these metrics
 per dispatch and for the whole workload:
 
-- **Cycles:** the cycles of each run, and of its kernel (the workgroup loop),
-  which the firmware measures.
+- **Cycles & launch share:** the total cycles of each run, the kernel cycles
+  (the workgroup loop, which the firmware measures), and the derived non-kernel
+  launch share.
 - **ITCM and DTCM use:** the use of the firmware ELF (bundle), the heap of the
   dispatch data and, with `--coralnpu_stats_collect=stack`, the stack peak.
 - **Tile grid:** the workgroup, DTCM and vector tile sizes of the root op, and
   its Zvt grid (bundle).
-- **Static Zvt rate:** the Zvt candidates that the compiler lowered to Zvt
-  (bundle).
+- **Static work & hardware lower bounds:** compiler IR MAC/vector op counts and
+  logical boundary I/O bytes (bundle), joined offline by `roofline.py` into
+  ideal compute and memory cycle lower bounds, achieved `MAC/cyc`, `CPI`, and
+  kernel slowdown (`comp` and `comp+mem`).
+- **Zvt rates & kernel cycle share:** static and MAC-weighted Zvt lowering rates
+  plus the share of kernel cycles spent in Zvt-lowered dispatches.
 - **Instruction mix & memory traffic:** with
   `--coralnpu_stats_collect=inst,mem` on tracing-capable simulators (MPACT),
   whole-dispatch retired Zvt/RVV/scalar instruction counts and core data byte
@@ -49,7 +54,8 @@ bazel test --config=dev //metrics/tests/report:mlp_f32
 cat bazel-testlogs/metrics/tests/report/mlp_f32/test.outputs/report.md
 ```
 
-Without Bazel, the same report takes three commands:
+Without Bazel, the same report takes three commands (or use
+`bazel run --config=dev //metrics/tools:report -- ...`):
 
 ```shell
 iree-compile --iree-hal-target-device=coralnpu \
@@ -58,7 +64,7 @@ iree-compile --iree-hal-target-device=coralnpu \
 iree-run-module --module=model.vmfb --device=coralnpu --simulator=mpact \
   --coralnpu_stats_format=json --coralnpu_stats_file=stats.jsonl \
   --coralnpu_stats_collect=stack,inst,mem --input=...
-python3 metrics/tools/report.py --compiler-metrics model.metrics.json \
+python3 -m metrics.tools.report --compiler-metrics model.metrics.json \
   --runtime-stats stats.jsonl
 ```
 
@@ -67,8 +73,9 @@ whose keys the docstring of `report.py` describes. The report of the MLP
 starts with a summary of the workload:
 
 ```markdown
-- Static Zvt rate: 2 of 2 Zvt candidates lowered to Zvt (100.0%)
-- mpact: 2 dispatch runs, 0 failed, 2169 cycles, 1589 in the kernels
+- Static Zvt rate: 2 of 2 Zvt candidates lowered to Zvt (100.0%, 100.0% of candidate MACs)
+- Static work: 40960 MACs, 2048 other ops, 19584 B I/O (4.29 ops/B); lower bound: 896 comp, 1224 mem cycles
+- mpact: 2 dispatch runs, 0 failed, 2169 cycles (1589 kernel, 26.7% launch), CPI 1.01, 25.78 MAC/cyc, 100.0% Zvt MACs, 100.0% Zvt kernel cycles; slowdown 1.77x comp, 0.75x comp+mem
 ```
 
 Keep these limits in mind:
@@ -127,8 +134,10 @@ as it compiles each executable. The metrics hooks
   metrics passes record facts about each dispatch in the `coralnpu.metrics`
   attribute of its function (`metrics/compiler/MetricsAttr.h`): the tile grid of
   the root op and whether it is a Zvt candidate
-  (`metrics/compiler/RecordTileGridPass.h`), and whether the matrix codegen
-  lowered it to Zvt (`metrics/compiler/RecordZvtLoweringPass.h`);
+  (`metrics/compiler/RecordTileGridPass.h`), target-agnostic static compute work
+  and logical boundary I/O (`metrics/compiler/RecordWorkPass.h`), and whether
+  the matrix codegen lowered it to Zvt
+  (`metrics/compiler/RecordZvtLoweringPass.h`);
 - when the backend serializes the executable, the bundle gets the target, the
   dispatches with their `coralnpu.metrics` entries, and the ITCM and DTCM use of
   the linked firmware ELF (`metrics/compiler/MetricsElf.h`).

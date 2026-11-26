@@ -23,14 +23,21 @@ package(
 )
 
 py_library(
+    name = "roofline_lib",
+    srcs = ["roofline.py"],
+)
+
+py_library(
     name = "report_lib",
     srcs = ["report.py"],
+    deps = [":roofline_lib"],
 )
 
 # Writes the report of compiler metrics bundles and runtime stats files.
 py_binary(
     name = "report",
     srcs = ["report.py"],
+    deps = [":roofline_lib"],
 )
 
 py_library(

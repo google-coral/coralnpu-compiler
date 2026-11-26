@@ -25,8 +25,10 @@ dispatch name), and reports, per dispatch and for the whole workload:
   - the cycles of the runs and of their kernels (the workgroup loops);
   - the ITCM and DTCM use of the firmware, the heap and the stack peak;
   - the tile grid of the root op;
-  - the static Zvt lowering rate: the Zvt candidates that the compiler lowered
-    to Zvt;
+  - the compiler IR static work and ideal hardware cycle lower bounds;
+  - the static and MAC-weighted Zvt lowering rates, Zvt kernel cycle share,
+    achieved MAC/cycle, CPI, non-kernel launch share, and slowdowns over ideal
+    hardware bounds;
   - optional whole-dispatch dynamic instruction mix and core data memory
     traffic from tracing-capable simulators.
 Prints the report as markdown (--format=pretty) or as one JSON document
@@ -39,17 +41,20 @@ The JSON document has these keys:
   simulators   [the backend.simulator values of the stats]
   executables  [{executable, itcm, dtcm}]: the ELF regions of the bundles
   dispatches   [{executable, name, in_bundle, itcm_used, data_used, tile_grid,
-               zvt, runs}]: in_bundle is whether a bundle had the dispatch;
-               tile_grid and zvt come from the bundle; itcm_used and data_used
-               come from the bundle (or the runtime stats when absent); runs is
-               {<simulator>: run}
-  summary      {firmware, zvt, simulators}: firmware is {executables,
-               itcm_used, dtcm_used}, the peak static ELF region use across
-               executables; zvt is {candidates, lowered_candidates, rate}, the
-               static Zvt lowering rate over the dispatches of the bundles;
-               simulators is {<simulator>: {runs, failures, cycles, instret,
-               inst_mix, mem_traffic, memory}}, over the runs of all the
-               dispatches
+               zvt, work, lower_bound, runs}]: in_bundle is whether a bundle
+               had the dispatch; tile_grid and zvt come from the bundle; work
+               and lower_bound are derived from bundle work via roofline.py;
+               itcm_used and data_used come from the bundle (or the runtime
+               stats when absent); runs is {<simulator>: run}
+  summary      {firmware, zvt, work?, lower_bound?, simulators}: firmware is
+               {executables, itcm_used, dtcm_used}, the peak static ELF region
+               use across executables; zvt is {candidates, lowered_candidates,
+               rate?, mac_rate?}, the static Zvt lowering rate over the
+               dispatches of the bundles; work and lower_bound sum across all
+               bundled dispatches when complete; simulators is {<simulator>:
+               {runs, failures, cycles, instret, inst_mix, mem_traffic, memory,
+               zvt?, cpi?, macs_per_cycle?, slowdown?}}, over the runs of all
+               the dispatches
 A run aggregates the stats records of one dispatch on one simulator:
   runs, failures   the number of records, and of the failed ones
   cycles           {total, kernel}: sums over the runs
@@ -60,13 +65,16 @@ A run aggregates the stats records of one dispatch on one simulator:
   mem_traffic      {itcm, dtcm, ddr, other}: whole-dispatch core data byte sums
   memory           {heap_used, stack_peak, stack_overflow}: maxima over the
                    runs
+  cpi              cycles.kernel / instret.kernel (when failures == 0)
+  macs_per_cycle   (runs * work.ops.macs) / cycles.kernel (when failures == 0)
+  slowdown         {compute?, compute_mem?}: kernel / ideal cycle lower bounds
 A sum or per-run mean is left out unless all the runs that it covers reported
 the value (inst_mix and mem_traffic require atomic completeness across all 11
 instruction buckets and all 8 region byte leaves).
 Adding keys keeps the schema version; renaming or removing keys bumps it.
 
 Usage:
-  report.py --compiler-metrics model.metrics.json \\
+  python3 -m metrics.tools.report --compiler-metrics model.metrics.json \\
       --runtime-stats stats.jsonl [--format=pretty] [--output FILE]
 """
 
@@ -74,6 +82,8 @@ import argparse
 import json
 import os
 import sys
+
+from metrics.tools import roofline
 
 SCHEMA = "coralnpu.report.v1"
 _BUNDLE_SCHEMA = "coralnpu.metrics.v1"
@@ -95,6 +105,14 @@ _TELEMETRY_SCHEMAS = (
     ("inst_mix", _INST_MIX_SCHEMA),
     ("mem_traffic", _MEM_TRAFFIC_SCHEMA),
 )
+
+
+def resolve_cli_path(path):
+  """Resolves a relative CLI |path| against BUILD_WORKING_DIRECTORY under bazel run."""
+  if os.path.isabs(path):
+    return path
+  working_dir = os.environ.get("BUILD_WORKING_DIRECTORY")
+  return os.path.join(working_dir, path) if working_dir else path
 
 
 def load_bundles(paths):
@@ -317,15 +335,24 @@ def build_report(bundles, records):
     }
     for compiler in bundle.get("dispatches", []):
       key = (exe_name, compiler["name"])
-      dispatches[key] = {
+      entry = {
           "executable": exe_name,
           "name": compiler["name"],
           "in_bundle": True,
           **static_mem,
           **{
-              key: compiler[key] for key in ("tile_grid", "zvt") if key in compiler
+              k: compiler[k] for k in ("tile_grid", "zvt") if k in compiler
           },
       }
+      if "work" in compiler:
+        work = roofline.summarize_work(compiler["work"])
+        if work is not None:
+          entry["work"] = work
+          lower_bound = roofline.compute_lower_bound(compiler["work"],
+                                                     report.get("target", {}))
+          if lower_bound is not None:
+            entry["lower_bound"] = lower_bound
+      dispatches[key] = entry
   # Dispatches that ran without a bundle are appended at the end.
   for (exe_name, name), runs in by_dispatch.items():
     entry = dispatches.setdefault(
@@ -365,6 +392,7 @@ def build_report(bundles, records):
           for simulator in simulators
       },
   }
+  roofline.attach_roofline(report)
   return report
 
 
@@ -408,6 +436,38 @@ def _fmt(value):
 def _percent(rate):
   """Formats the rate |rate| as a percentage; None is shown as n/a."""
   return "n/a" if rate is None else f"{rate * 100:.1f}%"
+
+
+def _rate(value):
+  """Formats a rate or ratio |value| to two decimals; None is shown as n/a."""
+  return "n/a" if value is None else f"{value:.2f}"
+
+
+def _slowdown(value):
+  """Formats a slowdown |value| with an `x` suffix; None is shown as n/a."""
+  return "n/a" if value is None else f"{value:.2f}x"
+
+
+def _launch_share(cycles, failures):
+  """Returns non-kernel launch share in [0, 1] from exact cycle sums, or None."""
+  if failures or not isinstance(cycles, dict):
+    return None
+  total = cycles.get("total")
+  kernel = cycles.get("kernel")
+  if (not isinstance(total, int) or isinstance(total, bool) or total <= 0 or
+      not isinstance(kernel, int) or isinstance(kernel, bool) or kernel < 0):
+    return None
+  return max(0, total - kernel) / total
+
+
+def _ops_per_byte(work):
+  """Returns `(2 * macs + other) / (read_bytes + write_bytes)`, or None."""
+  ops = work["ops"]
+  io = work["io"]
+  io_bytes = io["read_bytes"] + io["write_bytes"]
+  if io_bytes <= 0:
+    return None
+  return (2 * ops["macs"] + ops["other"]) / io_bytes
 
 
 def format_table(header, rows, groups=None):
@@ -456,6 +516,42 @@ def format_table(header, rows, groups=None):
   return "```\n" + "\n".join(lines) + "\n```\n"
 
 
+def _format_simulator_summary(simulator, summary):
+  """Returns the summary bullet line for |simulator|."""
+  cycles = summary.get("cycles", {})
+  launch = _launch_share(cycles, summary["failures"])
+  if launch is not None:
+    cycle_text = (f"{cycles['total']} cycles ({cycles['kernel']} kernel, "
+                  f"{_percent(launch)} launch)")
+  else:
+    cycle_text = (f"{_fmt(cycles.get('total'))} cycles, "
+                  f"{_fmt(cycles.get('kernel'))} in the kernels")
+  parts = [
+      f"{summary['runs']} dispatch runs",
+      f"{summary['failures']} failed",
+      cycle_text,
+  ]
+  if "cpi" in summary:
+    parts.append(f"CPI {_rate(summary['cpi'])}")
+  if "macs_per_cycle" in summary:
+    parts.append(f"{_rate(summary['macs_per_cycle'])} MAC/cyc")
+  sim_zvt = summary.get("zvt", {})
+  if "mac_rate" in sim_zvt:
+    parts.append(f"{_percent(sim_zvt['mac_rate'])} Zvt MACs")
+  if "kernel_cycle_share" in sim_zvt:
+    parts.append(f"{_percent(sim_zvt['kernel_cycle_share'])} Zvt kernel cycles")
+  line = f"- {simulator}: {', '.join(parts)}"
+  slowdown = summary.get("slowdown", {})
+  slowdown_parts = []
+  if "compute" in slowdown:
+    slowdown_parts.append(f"{_slowdown(slowdown['compute'])} comp")
+  if "compute_mem" in slowdown:
+    slowdown_parts.append(f"{_slowdown(slowdown['compute_mem'])} comp+mem")
+  if slowdown_parts:
+    line += f"; slowdown {', '.join(slowdown_parts)}"
+  return line + "\n"
+
+
 def _summary_lines(report):
   """Returns the lines of the workload summary of the pretty format."""
   target = report.get("target", {})
@@ -471,14 +567,27 @@ def _summary_lines(report):
                f"bytes of DTCM, without the heap and the stack, in "
                f"{firmware['executables']} executables\n")
   zvt = report["summary"]["zvt"]
+  zvt_details = [_percent(zvt.get("rate"))]
+  if "mac_rate" in zvt:
+    zvt_details.append(f"{_percent(zvt['mac_rate'])} of candidate MACs")
   lines.append(f"- Static Zvt rate: {zvt['lowered_candidates']} of "
                f"{zvt['candidates']} Zvt candidates lowered to Zvt "
-               f"({_percent(zvt.get('rate'))})\n")
+               f"({', '.join(zvt_details)})\n")
+  work = report["summary"].get("work")
+  if work is not None:
+    ops = work["ops"]
+    io = work["io"]
+    io_bytes = io["read_bytes"] + io["write_bytes"]
+    work_line = (
+        f"- Static work: {ops['macs']} MACs, {ops['other']} other ops, "
+        f"{io_bytes} B I/O ({_rate(_ops_per_byte(work))} ops/B)")
+    lower_bound = report["summary"].get("lower_bound")
+    if lower_bound is not None:
+      work_line += (f"; lower bound: {lower_bound['compute_cycles']} comp, "
+                    f"{lower_bound['mem_cycles']} mem cycles")
+    lines.append(work_line + "\n")
   for simulator, summary in report["summary"]["simulators"].items():
-    cycles = summary.get("cycles", {})
-    lines.append(f"- {simulator}: {summary['runs']} dispatch runs, "
-                 f"{summary['failures']} failed, {_fmt(cycles.get('total'))} "
-                 f"cycles, {_fmt(cycles.get('kernel'))} in the kernels\n")
+    lines.append(_format_simulator_summary(simulator, summary))
   return lines
 
 
@@ -526,12 +635,63 @@ def _dispatch_rows(report, names):
           run.get("failures"),
           cycles.get("total"),
           cycles.get("kernel"),
+          _percent(_launch_share(run.get("cycles"), run.get("failures", 0))),
           run.get("instret_per_run", {}).get("kernel"),
           dispatch.get("itcm_used"),
           dispatch.get("data_used"),
           memory.get("heap_used"),
           stack,
           zvt,
+      ])
+  return rows
+
+
+def _static_work_rows(report, names):
+  """Returns rows for `## Static work`, one per dispatch carrying `work`."""
+  rows = []
+  for dispatch in report["dispatches"]:
+    work = dispatch.get("work")
+    if work is None:
+      continue
+    ops = work["ops"]
+    io = work["io"]
+    lower_bound = dispatch.get("lower_bound") or {}
+    rows.append([
+        names[(dispatch["executable"], dispatch["name"])],
+        ops["macs"],
+        ops["other"],
+        io["read_bytes"] + io["write_bytes"],
+        _rate(_ops_per_byte(work)),
+        lower_bound.get("compute_cycles"),
+        lower_bound.get("mem_cycles"),
+    ])
+  return rows
+
+
+def _throughput_rows(report, names):
+  """Returns rows for `## Throughput & lower bounds`, filtered to active sims."""
+  metric_keys = ("macs_per_cycle", "cpi", "slowdown")
+  active_sims = {
+      simulator for dispatch in report["dispatches"]
+      for simulator, run in dispatch.get("runs", {}).items()
+      if any(key in run for key in metric_keys)
+  }
+  if not active_sims:
+    return []
+  rows = []
+  for dispatch in report["dispatches"]:
+    name = names[(dispatch["executable"], dispatch["name"])]
+    for simulator, run in dispatch.get("runs", {}).items():
+      if simulator not in active_sims:
+        continue
+      slowdown = run.get("slowdown", {})
+      rows.append([
+          name,
+          simulator,
+          _rate(run.get("macs_per_cycle")),
+          _rate(run.get("cpi")),
+          _slowdown(slowdown.get("compute")),
+          _slowdown(slowdown.get("compute_mem")),
       ])
   return rows
 
@@ -583,6 +743,22 @@ def _telemetry_rows(report, names, key, schema, include_total=False):
   return rows
 
 
+def _static_work_caption(target):
+  """Returns the `## Static work` caption derived from |target|."""
+  vlen = target.get("vlen") if isinstance(target, dict) else None
+  if (not isinstance(vlen, int) or isinstance(vlen, bool) or vlen <= 0 or
+      vlen % 32 != 0):
+    return ("Per run: compiler IR work (left) and ideal cycle lower bounds "
+            "(right).\n\n")
+  te = vlen // 8
+  if target.get("zvt") is True:
+    return (f"Per run: compiler IR work (left) and ideal cycle lower bounds "
+            f"(right: peak {te}x{te}xTK matrix tiles, 2x RVV pipes, "
+            f"{te} B/cycle DBus).\n\n")
+  return (f"Per run: compiler IR work (left) and ideal cycle lower bounds "
+          f"(right: 2x RVV pipes, {te} B/cycle DBus).\n\n")
+
+
 def format_pretty(report):
   """Returns the report document |report| as markdown."""
   names = dispatch_names(report["dispatches"])
@@ -591,14 +767,15 @@ def format_pretty(report):
   out.append("\n## Dispatches\n\n")
   out.append(
       "Per run: the cycles of the run and of the kernel (the workgroup "
-      "loop), the instructions of the kernel, the ITCM and static DTCM "
-      "data of the executable, the heap and the stack peak in bytes "
-      "(\"!\" for an overflow), and whether the root op is a Zvt "
-      "candidate and lowered to Zvt (\"cand/low\" when they differ).\n\n")
+      "loop), the non-kernel launch share, the instructions of the kernel, "
+      "the ITCM and static DTCM data of the executable, the heap and the "
+      "stack peak in bytes (\"!\" for an overflow), and whether the root op "
+      "is a Zvt candidate and lowered to Zvt (\"cand/low\" when they "
+      "differ).\n\n")
   out.append(
       format_table([
           "dispatch", "simulator", "runs", "failed", "cycles", "kernel",
-          "kinstret", "itcm", "data", "heap", "stack", "zvt"
+          "launch", "kinstret", "itcm", "data", "heap", "stack", "zvt"
       ], _dispatch_rows(report, names)))
   rows = _tile_grid_rows(report, names)
   if rows:
@@ -610,6 +787,29 @@ def format_pretty(report):
         format_table(
             ["dispatch", "op", "loops", "workgroup", "dtcm", "vector", "zvt"],
             rows))
+  work_rows = _static_work_rows(report, names)
+  if work_rows:
+    out.append("\n## Static work\n\n")
+    out.append(_static_work_caption(report.get("target")))
+    out.append(
+        format_table(
+            ["dispatch", "macs", "other", "io_B", "ops/B", "comp", "mem"],
+            work_rows,
+            groups=(("ops", 1, 2), ("lower bound", 5, 6)),
+        ))
+  throughput_rows = _throughput_rows(report, names)
+  if throughput_rows:
+    out.append("\n## Throughput & lower bounds\n\n")
+    out.append(
+        "Measured kernel throughput and CPI (left) vs. slowdown over ideal "
+        "cycle lower bounds (right; kernel / bound, lower is better; < 1.0x "
+        "on comp+mem indicates compute/memory overlap).\n\n")
+    out.append(
+        format_table(
+            ["dispatch", "simulator", "mac/cyc", "cpi", "comp", "comp+mem"],
+            throughput_rows,
+            groups=(("slowdown", 4, 5),),
+        ))
   inst_rows = _telemetry_rows(report,
                               names,
                               "inst_mix",
@@ -674,9 +874,12 @@ def _parse_args(argv):
 def main(argv=None):
   """Writes the report of the inputs; returns 2 if one can't be read."""
   args = _parse_args(argv)
+  compiler_paths = [resolve_cli_path(p) for p in args.compiler_metrics]
+  stats_paths = [resolve_cli_path(p) for p in args.runtime_stats]
+  output_path = resolve_cli_path(args.output) if args.output else None
   try:
-    bundles = load_bundles(args.compiler_metrics)
-    records = read_stats(args.runtime_stats)
+    bundles = load_bundles(compiler_paths)
+    records = read_stats(stats_paths)
     report = build_report(bundles, records)
   except (OSError, ValueError) as e:
     print(f"error: {e}", file=sys.stderr)
@@ -685,8 +888,8 @@ def main(argv=None):
     text = json.dumps(report, indent=2) + "\n"
   else:
     text = format_pretty(report)
-  if args.output:
-    with open(args.output, "w") as f:
+  if output_path:
+    with open(output_path, "w") as f:
       f.write(text)
   else:
     sys.stdout.write(text)
