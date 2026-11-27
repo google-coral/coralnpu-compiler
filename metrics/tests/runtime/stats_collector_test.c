@@ -42,8 +42,6 @@
     }                                                                          \
   } while (0)
 
-#define FAKE_REQUEST_ADDR 0x10000u
-
 #define F_NONE IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_NONE
 #define F_CYCLES IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_CYCLES_TOTAL
 #define F_KCYCLES IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_CYCLES_KERNEL
@@ -68,30 +66,25 @@ enum fake_event_e {
   EVT_READ_MEM,
   EVT_SET_TRACE,
   EVT_SET_MEM,
-  EVT_CYCLE_COUNT,
 };
 
-// Fake core capturing registered callbacks, mailbox reads, and hook ordering.
+// Fake core capturing registered callbacks and memory/hook call ordering.
 typedef struct fake_core_t {
-  uint64_t cycles;
   bool allow_trace;
   bool allow_mem;
   iree_hal_coralnpu_trace_callback_fn_t trace_cb;
   void* trace_user_data;
   iree_hal_coralnpu_memory_access_callback_fn_t mem_cb;
   void* mem_user_data;
-  // When non-zero, mailbox reads require |address == mailbox_addr|.
-  uint32_t mailbox_addr;
-  coralnpu_dispatch_request_t mailbox;
   int events[16];
   int event_count;
 } fake_core_t;
 
 typedef struct total_cycles_case_t {
   const char* name;
-  uint64_t cycle_start;
-  uint64_t cycle_end;
+  uint64_t host_cycles;
   bool halted;
+  bool provide_request;
   uint32_t magic;
   uint16_t version;
   uint32_t valid_mask;
@@ -111,25 +104,13 @@ static void record_event(fake_core_t* c, int evt) {
   }
 }
 
-// Returns the fake core's current cycle count and logs EVT_CYCLE_COUNT.
-static uint64_t fake_cycle_count(void* self) {
-  fake_core_t* c = (fake_core_t*)self;
-  record_event(c, EVT_CYCLE_COUNT);
-  return c->cycles;
-}
-
-// Serves mailbox reads (or zeroes for stack scans / unmatched addresses) and
-// logs EVT_READ_MEM.
+// Serves zeroes for stack scans and logs EVT_READ_MEM.
 static void fake_read_mem(void* self, uint32_t address, void* data,
                           size_t size) {
   fake_core_t* c = (fake_core_t*)self;
+  (void)address;
   record_event(c, EVT_READ_MEM);
-  if ((c->mailbox_addr == 0 || address == c->mailbox_addr) &&
-      size == sizeof(c->mailbox)) {
-    memcpy(data, &c->mailbox, sizeof(c->mailbox));
-  } else {
-    memset(data, 0, size);
-  }
+  memset(data, 0, size);
 }
 
 // Records a host memory write (e.g. stack painting) in the call-order log.
@@ -180,18 +161,19 @@ static iree_hal_coralnpu_memory_stats_t default_memory(void) {
 static bool run_total_cycles_case(const total_cycles_case_t* test) {
   fake_core_t core;
   memset(&core, 0, sizeof(core));
-  core.cycles = test->cycle_start;
-  core.mailbox_addr = FAKE_REQUEST_ADDR;
-  core.mailbox.magic = test->magic;
-  core.mailbox.version = test->version;
-  core.mailbox.status = CORALNPU_DISPATCH_STATUS_COMPLETE;
-  core.mailbox.valid_mask = test->valid_mask;
-  core.mailbox.kernel_cycles_lo = (uint32_t)test->fw_kernel_cycles;
-  core.mailbox.kernel_cycles_hi = (uint32_t)(test->fw_kernel_cycles >> 32);
-  core.mailbox.kernel_instret_lo = (uint32_t)test->fw_kernel_instret;
-  core.mailbox.kernel_instret_hi = (uint32_t)(test->fw_kernel_instret >> 32);
-  core.mailbox.total_cycles_lo = (uint32_t)test->fw_total_cycles;
-  core.mailbox.total_cycles_hi = (uint32_t)(test->fw_total_cycles >> 32);
+
+  coralnpu_dispatch_request_t mailbox;
+  memset(&mailbox, 0, sizeof(mailbox));
+  mailbox.magic = test->magic;
+  mailbox.version = test->version;
+  mailbox.status = CORALNPU_DISPATCH_STATUS_COMPLETE;
+  mailbox.valid_mask = test->valid_mask;
+  mailbox.kernel_cycles_lo = (uint32_t)test->fw_kernel_cycles;
+  mailbox.kernel_cycles_hi = (uint32_t)(test->fw_kernel_cycles >> 32);
+  mailbox.kernel_instret_lo = (uint32_t)test->fw_kernel_instret;
+  mailbox.kernel_instret_hi = (uint32_t)(test->fw_kernel_instret >> 32);
+  mailbox.total_cycles_lo = (uint32_t)test->fw_total_cycles;
+  mailbox.total_cycles_hi = (uint32_t)(test->fw_total_cycles >> 32);
 
   iree_hal_coralnpu_stats_collector_t collector;
   iree_hal_coralnpu_stats_collector_initialize(/*collect_fields=*/0,
@@ -203,18 +185,22 @@ static bool run_total_cycles_case(const total_cycles_case_t* test) {
       .core =
           {
               .self = &core,
-              .cycle_count = fake_cycle_count,
               .read_mem = fake_read_mem,
               .write_mem = fake_write_mem,
           },
-      .dispatch_request_addr = FAKE_REQUEST_ADDR,
       .heap_cursor = 0,
       .halted = false,
+      .cycles = 0,
+      .dispatch_request = NULL,
   };
   hooks.before_run(hooks.self, &run);
-  core.cycles = test->cycle_end;
   run.halted = test->halted;
+  run.cycles = test->host_cycles;
+  run.dispatch_request = test->provide_request ? &mailbox : NULL;
   hooks.after_run(hooks.self, &run);
+
+  // The collector must consume run.dispatch_request without issuing read_mem.
+  CHECK(core.event_count == 0);
 
   const iree_hal_coralnpu_dispatch_stats_t* stats = &collector.stats;
   if (stats->valid_fields != test->expected_fields ||
@@ -241,9 +227,9 @@ static bool test_total_cycles_host_precedence_and_fallback(void) {
       // total_cycles.
       {
           .name = "zero_host_fallback",
-          .cycle_start = 0,
-          .cycle_end = 0,
+          .host_cycles = 0,
           .halted = true,
+          .provide_request = true,
           .magic = CORALNPU_DISPATCH_MAGIC,
           .version = CORALNPU_DISPATCH_VERSION,
           .valid_mask = ALL_FIRMWARE_VALID_BITS,
@@ -255,13 +241,13 @@ static bool test_total_cycles_host_precedence_and_fallback(void) {
           .expected_kernel = 321,
           .expected_instret = 210,
       },
-      // Host cycle_end > cycle_start takes precedence over firmware
+      // Positive backend-sampled host cycles take precedence over firmware
       // total_cycles.
       {
           .name = "host_precedence",
-          .cycle_start = 100,
-          .cycle_end = 550,
+          .host_cycles = 450,
           .halted = true,
+          .provide_request = true,
           .magic = CORALNPU_DISPATCH_MAGIC,
           .version = CORALNPU_DISPATCH_VERSION,
           .valid_mask = ALL_FIRMWARE_VALID_BITS,
@@ -273,13 +259,12 @@ static bool test_total_cycles_host_precedence_and_fallback(void) {
           .expected_kernel = 300,
           .expected_instret = 200,
       },
-      // Timeout (!halted) skips reading the mailbox and omits firmware
-      // counters.
+      // Timeout (!halted) skips mailbox counters even if a pointer is set.
       {
           .name = "not_halted",
-          .cycle_start = 0,
-          .cycle_end = 0,
+          .host_cycles = 0,
           .halted = false,
+          .provide_request = true,
           .magic = CORALNPU_DISPATCH_MAGIC,
           .version = CORALNPU_DISPATCH_VERSION,
           .valid_mask = ALL_FIRMWARE_VALID_BITS,
@@ -288,12 +273,29 @@ static bool test_total_cycles_host_precedence_and_fallback(void) {
           .fw_kernel_instret = 400,
           .expected_fields = F_NONE,
       },
+      // Halted with NULL dispatch_request safely skips mailbox counters while
+      // keeping backend-sampled host cycles when non-zero.
+      {
+          .name = "halted_null_request_zero_cycles",
+          .host_cycles = 0,
+          .halted = true,
+          .provide_request = false,
+          .expected_fields = F_NONE,
+      },
+      {
+          .name = "halted_null_request_with_host_cycles",
+          .host_cycles = 123,
+          .halted = true,
+          .provide_request = false,
+          .expected_fields = F_CYCLES,
+          .expected_total = 123,
+      },
       // Failed dispatch (valid_mask == 0) leaves all counters unset.
       {
           .name = "zero_valid_mask",
-          .cycle_start = 0,
-          .cycle_end = 0,
+          .host_cycles = 0,
           .halted = true,
+          .provide_request = true,
           .magic = CORALNPU_DISPATCH_MAGIC,
           .version = CORALNPU_DISPATCH_VERSION,
           .valid_mask = 0,
@@ -305,9 +307,9 @@ static bool test_total_cycles_host_precedence_and_fallback(void) {
       // Corrupt magic omits all firmware counters including fallback total.
       {
           .name = "corrupt_magic",
-          .cycle_start = 0,
-          .cycle_end = 0,
+          .host_cycles = 0,
           .halted = true,
+          .provide_request = true,
           .magic = CORALNPU_DISPATCH_MAGIC ^ 1u,
           .version = CORALNPU_DISPATCH_VERSION,
           .valid_mask = ALL_FIRMWARE_VALID_BITS,
@@ -319,9 +321,9 @@ static bool test_total_cycles_host_precedence_and_fallback(void) {
       // Corrupt version omits all firmware counters including fallback total.
       {
           .name = "corrupt_version",
-          .cycle_start = 0,
-          .cycle_end = 0,
+          .host_cycles = 0,
           .halted = true,
+          .provide_request = true,
           .magic = CORALNPU_DISPATCH_MAGIC,
           .version = CORALNPU_DISPATCH_VERSION + 1u,
           .valid_mask = ALL_FIRMWARE_VALID_BITS,
@@ -333,9 +335,9 @@ static bool test_total_cycles_host_precedence_and_fallback(void) {
       // Kernel-only valid_mask populates kernel counters without total_cycles.
       {
           .name = "partial_valid_mask_without_total_cycles",
-          .cycle_start = 0,
-          .cycle_end = 0,
+          .host_cycles = 0,
           .halted = true,
+          .provide_request = true,
           .magic = CORALNPU_DISPATCH_MAGIC,
           .version = CORALNPU_DISPATCH_VERSION,
           .valid_mask = KERNEL_FIRMWARE_VALID_BITS,
@@ -359,7 +361,7 @@ static bool test_total_cycles_host_precedence_and_fallback(void) {
 // Checks DTCM/DDR fast paths, ITCM, MMIO, DMA trace, straddling region splits,
 // size==0, 32-bit end wrap-around, and exact byte conservation.
 static bool test_mem_traffic_regions_and_splits(void) {
-  fake_core_t core = {.cycles = 10, .allow_trace = true, .allow_mem = true};
+  fake_core_t core = {.allow_trace = true, .allow_mem = true};
   iree_hal_coralnpu_memory_stats_t mem = default_memory();
   iree_hal_coralnpu_stats_collector_t collector;
   iree_hal_coralnpu_stats_collector_initialize(F_INST | F_MEM, &mem,
@@ -371,7 +373,6 @@ static bool test_mem_traffic_regions_and_splits(void) {
       .core =
           {
               .self = &core,
-              .cycle_count = fake_cycle_count,
               .read_mem = fake_read_mem,
               .write_mem = fake_write_mem,
               .set_trace_callback = fake_set_trace,
@@ -419,7 +420,7 @@ static bool test_mem_traffic_regions_and_splits(void) {
   // without overflowing uint32_t or falsely overlapping ITCM at 0x0.
   core.mem_cb(core.mem_user_data, 0xfffffffcu, 8, /*is_store=*/false);
 
-  core.cycles = 50;
+  run.cycles = 40;
   hooks.after_run(hooks.self, &run);
 
   const iree_hal_coralnpu_dispatch_stats_t* s = &collector.stats;
@@ -445,7 +446,7 @@ static bool test_mem_traffic_regions_and_splits(void) {
 // Checks 64-bit wrap-around split when a DDR window touches 0x100000000, and
 // ELF-less collapse (memory == NULL collapses ITCM/DTCM to size 0).
 static bool test_elfless_and_high_boundary_wrap(void) {
-  fake_core_t core = {.cycles = 5, .allow_trace = true, .allow_mem = true};
+  fake_core_t core = {.allow_trace = true, .allow_mem = true};
   iree_hal_coralnpu_stats_collector_t collector;
   iree_hal_coralnpu_stats_collector_initialize(F_MEM, /*memory=*/NULL,
                                                &collector);
@@ -456,7 +457,6 @@ static bool test_elfless_and_high_boundary_wrap(void) {
       .core =
           {
               .self = &core,
-              .cycle_count = fake_cycle_count,
               .read_mem = fake_read_mem,
               .write_mem = fake_write_mem,
               .set_memory_access_callback = fake_set_mem,
@@ -477,7 +477,7 @@ static bool test_elfless_and_high_boundary_wrap(void) {
   // Access straddling 0x100000000 splits 4B into DDR and 4B into other.
   core.mem_cb(core.mem_user_data, 0xfffffffcu, 8, /*is_store=*/false);
 
-  core.cycles = 15;
+  run.cycles = 10;
   hooks.after_run(hooks.self, &run);
 
   const iree_hal_coralnpu_dispatch_stats_t* s = &collector.stats;
@@ -499,26 +499,26 @@ static bool test_elfless_and_high_boundary_wrap(void) {
 static bool test_non_tracing_fallbacks_and_halted_false(void) {
   // Case 1: NULL callback setters silently leave both fields unset.
   {
-    fake_core_t core = {.cycles = 1};
+    fake_core_t core = {0};
     iree_hal_coralnpu_stats_collector_t collector;
     iree_hal_coralnpu_stats_collector_initialize(F_INST | F_MEM,
                                                  /*memory=*/NULL, &collector);
     iree_hal_coralnpu_run_hooks_t hooks =
         iree_hal_coralnpu_stats_collector_hooks(&collector);
     iree_hal_coralnpu_run_t run = {
-        .core = {.self = &core, .cycle_count = fake_cycle_count},
+        .core = {.self = &core},
         .halted = false,
     };
     hooks.before_run(hooks.self, &run);
-    core.cycles = 9;
+    run.cycles = 8;
     hooks.after_run(hooks.self, &run);
     CHECK(collector.stats.valid_fields == F_CYCLES);
   }
 
   // Case 2: set_trace returns false while set_mem returns true; halted=false
-  // retains mem_traffic and skips mailbox reads.
+  // retains mem_traffic and skips mailbox counters.
   {
-    fake_core_t core = {.cycles = 1, .allow_trace = false, .allow_mem = true};
+    fake_core_t core = {.allow_trace = false, .allow_mem = true};
     iree_hal_coralnpu_stats_collector_t collector;
     iree_hal_coralnpu_stats_collector_initialize(F_INST | F_MEM,
                                                  /*memory=*/NULL, &collector);
@@ -528,7 +528,6 @@ static bool test_non_tracing_fallbacks_and_halted_false(void) {
         .core =
             {
                 .self = &core,
-                .cycle_count = fake_cycle_count,
                 .read_mem = fake_read_mem,
                 .set_trace_callback = fake_set_trace,
                 .set_memory_access_callback = fake_set_mem,
@@ -541,13 +540,13 @@ static bool test_non_tracing_fallbacks_and_halted_false(void) {
     CHECK(core.trace_cb == NULL);
     CHECK(core.mem_cb != NULL);
     core.mem_cb(core.mem_user_data, 0x80000000u, 32, /*is_store=*/true);
-    core.cycles = 20;
+    run.cycles = 19;
     hooks.after_run(hooks.self, &run);
     CHECK((collector.stats.valid_fields & F_INST) == 0);
     CHECK(iree_all_bits_set(collector.stats.valid_fields, F_CYCLES | F_MEM));
     CHECK(collector.stats.mem_traffic.regions[IREE_HAL_CORALNPU_MEM_REGION_DDR]
               .write_bytes == 32);
-    // halted=false must never call read_mem for the mailbox.
+    // halted=false must never issue read_mem.
     for (int i = 0; i < core.event_count; ++i) {
       CHECK(core.events[i] != EVT_READ_MEM);
     }
@@ -556,7 +555,7 @@ static bool test_non_tracing_fallbacks_and_halted_false(void) {
   // Case 3: set_trace returns true while set_mem returns false; verifies
   // mem_traffic stays unset instead of silently emitting zero bytes.
   {
-    fake_core_t core = {.cycles = 1, .allow_trace = true, .allow_mem = false};
+    fake_core_t core = {.allow_trace = true, .allow_mem = false};
     iree_hal_coralnpu_stats_collector_t collector;
     iree_hal_coralnpu_stats_collector_initialize(F_INST | F_MEM,
                                                  /*memory=*/NULL, &collector);
@@ -566,7 +565,6 @@ static bool test_non_tracing_fallbacks_and_halted_false(void) {
         .core =
             {
                 .self = &core,
-                .cycle_count = fake_cycle_count,
                 .set_trace_callback = fake_set_trace,
                 .set_memory_access_callback = fake_set_mem,
             },
@@ -578,7 +576,7 @@ static bool test_non_tracing_fallbacks_and_halted_false(void) {
     CHECK(core.trace_cb != NULL);
     CHECK(core.mem_cb == NULL);
     core.trace_cb(core.trace_user_data, /*pc=*/0, /*inst=*/0x00000013u);
-    core.cycles = 10;
+    run.cycles = 9;
     hooks.after_run(hooks.self, &run);
     CHECK((collector.stats.valid_fields & F_MEM) == 0);
     CHECK(iree_all_bits_set(collector.stats.valid_fields, F_CYCLES | F_INST));
@@ -588,25 +586,23 @@ static bool test_non_tracing_fallbacks_and_halted_false(void) {
   return true;
 }
 
-// Verifies the RTL cycle-counter ordering invariant: before_run registers
-// stack paint and both callbacks before reading cycle_count, and after_run
-// reads cycle_count before reading the mailbox or scanning the stack.
-static bool test_cycle_counter_ordering(void) {
+// Verifies that before_run paints stack and registers callbacks, and after_run
+// reuses run->dispatch_request (issuing read_mem strictly for the stack scan).
+static bool test_stack_and_snapshot_hook_events(void) {
   fake_core_t core = {
-      .cycles = 100,
       .allow_trace = true,
       .allow_mem = true,
-      .mailbox =
-          {
-              .magic = CORALNPU_DISPATCH_MAGIC,
-              .version = CORALNPU_DISPATCH_VERSION,
-              .valid_mask = KERNEL_FIRMWARE_VALID_BITS,
-              .kernel_cycles_lo = 40,
-              .kernel_instret_lo = 35,
-          },
+  };
+  const coralnpu_dispatch_request_t mailbox = {
+      .magic = CORALNPU_DISPATCH_MAGIC,
+      .version = CORALNPU_DISPATCH_VERSION,
+      .status = CORALNPU_DISPATCH_STATUS_COMPLETE,
+      .valid_mask = KERNEL_FIRMWARE_VALID_BITS,
+      .kernel_cycles_lo = 40,
+      .kernel_instret_lo = 35,
   };
   iree_hal_coralnpu_memory_stats_t mem = default_memory();
-  // Shrink stack to 16 bytes so stack_paint/scan emit a single write/read.
+  // Use a small unguarded stack (heap_cursor == stack.start) for the event log.
   mem.stack.start = 0x00017ff0u;
   mem.stack.size = 16;
   mem.heap.size = mem.stack.start - mem.heap.start;
@@ -620,7 +616,6 @@ static bool test_cycle_counter_ordering(void) {
       .core =
           {
               .self = &core,
-              .cycle_count = fake_cycle_count,
               .read_mem = fake_read_mem,
               .write_mem = fake_write_mem,
               .set_trace_callback = fake_set_trace,
@@ -630,30 +625,21 @@ static bool test_cycle_counter_ordering(void) {
       .ddr_start = 0x80000000u,
       .ddr_size = 0x1000u,
       .halted = true,
+      .cycles = 100,
+      .dispatch_request = &mailbox,
   };
 
   hooks.before_run(hooks.self, &run);
-  CHECK(core.event_count >= 4);
-  // Last event of before_run must be cycle_count, preceded by stack paint and
-  // both callback registrations.
-  CHECK(core.events[core.event_count - 1] == EVT_CYCLE_COUNT);
-  bool saw_write = false;
-  bool saw_trace = false;
-  bool saw_mem = false;
-  for (int i = 0; i < core.event_count - 1; ++i) {
-    if (core.events[i] == EVT_WRITE_MEM) saw_write = true;
-    if (core.events[i] == EVT_SET_TRACE) saw_trace = true;
-    if (core.events[i] == EVT_SET_MEM) saw_mem = true;
-  }
-  CHECK(saw_write && saw_trace && saw_mem);
+  CHECK(core.event_count == 3);
+  CHECK(core.events[0] == EVT_WRITE_MEM);
+  CHECK(core.events[1] == EVT_SET_TRACE);
+  CHECK(core.events[2] == EVT_SET_MEM);
 
   core.event_count = 0;
-  core.cycles = 200;
   hooks.after_run(hooks.self, &run);
-  CHECK(core.event_count >= 2);
-  // First event of after_run must be cycle_count, before mailbox/stack reads.
-  CHECK(core.events[0] == EVT_CYCLE_COUNT);
-  CHECK(core.events[1] == EVT_READ_MEM);
+  // Only the stack scan reads memory; mailbox counters come from the snapshot.
+  CHECK(core.event_count == 1);
+  CHECK(core.events[0] == EVT_READ_MEM);
   CHECK(collector.stats.cycles_total == 100);
   CHECK(collector.stats.cycles_kernel == 40);
   CHECK(collector.stats.instret_kernel == 35);
@@ -666,7 +652,7 @@ int main(void) {
   if (!test_mem_traffic_regions_and_splits()) ++failures;
   if (!test_elfless_and_high_boundary_wrap()) ++failures;
   if (!test_non_tracing_fallbacks_and_halted_false()) ++failures;
-  if (!test_cycle_counter_ordering()) ++failures;
+  if (!test_stack_and_snapshot_hook_events()) ++failures;
 
   if (failures) {
     fprintf(stderr, "%d stats_collector tests failed\n", failures);

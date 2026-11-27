@@ -1165,8 +1165,8 @@ class ReportTest(unittest.TestCase):
 
     self.assertIn(
         "- mpact: 2 dispatch runs, 0 failed, 6506 cycles (6286 kernel, 3.4% "
-        "launch), CPI 1.00, 125.11 MAC/cyc, 100.0% Zvt MACs, 95.9% Zvt "
-        "kernel cycles; slowdown 0.51x comp, 0.33x comp+mem\n", text)
+        "launch), CPI 1.00, 125.11 MAC/cyc, 17.27 B/cyc, 100.0% Zvt MACs, "
+        "95.9% Zvt kernel cycles; slowdown 0.51x comp, 0.33x comp+mem\n", text)
     # Verilator had a failed run -> falls back to old cycle text and omits ratios.
     self.assertIn(
         "- verilator: 2 dispatch runs, 1 failed, 18940 cycles, 18700 in the "
@@ -1174,8 +1174,8 @@ class ReportTest(unittest.TestCase):
     # FPGA lacks cycles.total -> falls back to n/a cycles while keeping ratios.
     self.assertIn(
         "- fpga: 1 dispatch runs, 0 failed, n/a cycles, 18680 in the kernels, "
-        "CPI 3.10, 42.10 MAC/cyc, 100.0% Zvt MACs, 100.0% Zvt kernel cycles; "
-        "slowdown 1.52x comp, 0.99x comp+mem\n", text)
+        "CPI 3.10, 42.10 MAC/cyc, 5.70 B/cyc, 100.0% Zvt MACs, 100.0% Zvt "
+        "kernel cycles; slowdown 1.52x comp, 0.99x comp+mem\n", text)
 
     # Verify launch % cells in ## Dispatches (3.5%, 0.0%, n/a on failed/fpga).
     disp_lines = _section_table(text, "Dispatches")
@@ -1194,13 +1194,13 @@ class ReportTest(unittest.TestCase):
     self.assertEqual(
         tp_code,
         [
-            "                                    -- slowdown ---",
-            "dispatch  simulator  mac/cyc  cpi   comp   comp+mem",
-            "matmul    mpact      130.42   1.00  0.49x  0.32x",
-            "matmul    verilator  42.10    3.10  1.52x  0.99x",
-            "matmul    fpga       42.10    3.10  1.52x  0.99x",
-            "copy_op   mpact      n/a      1.00  n/a    2.00x",
-            "copy_op   verilator  n/a      n/a   n/a    n/a",
+            "                                           -- slowdown ---",
+            "dispatch  simulator  mac/cyc  B/cyc  cpi   comp   comp+mem",
+            "matmul    mpact      130.42   17.66  1.00  0.49x  0.32x",
+            "matmul    verilator  42.10    5.70   3.10  1.52x  0.99x",
+            "matmul    fpga       42.10    5.70   3.10  1.52x  0.99x",
+            "copy_op   mpact      n/a      8.00   1.00  n/a    2.00x",
+            "copy_op   verilator  n/a      n/a    n/a   n/a    n/a",
         ],
     )
 
@@ -1260,10 +1260,12 @@ class ReportTest(unittest.TestCase):
       self.assertNotIn("lower_bound", merged["summary"])
       run = dispatch["runs"]["mpact"]
       self.assertEqual(run["macs_per_cycle"], 5.12)
+      self.assertEqual(run["bytes_per_cycle"], 1.28)
       self.assertEqual(run["cpi"], 1.0)
       self.assertNotIn("slowdown", run)
       mpact_sum = merged["summary"]["simulators"]["mpact"]
       self.assertEqual(mpact_sum["macs_per_cycle"], 5.12)
+      self.assertEqual(mpact_sum["bytes_per_cycle"], 1.28)
       self.assertNotIn("slowdown", mpact_sum)
       text = report.format_pretty(merged)
       self.assertIn(
@@ -1400,11 +1402,83 @@ class ReportTest(unittest.TestCase):
     )
     bundled_run = unbundled_report["dispatches"][0]["runs"]["mpact"]
     self.assertEqual(bundled_run["macs_per_cycle"], 5.12)
+    self.assertEqual(bundled_run["bytes_per_cycle"], 1.28)
     self.assertIn("slowdown", bundled_run)
     mpact_sum = unbundled_report["summary"]["simulators"]["mpact"]
     self.assertEqual(mpact_sum["cpi"], 1.0)
-    for omitted in ("zvt", "macs_per_cycle", "slowdown"):
+    for omitted in ("zvt", "macs_per_cycle", "bytes_per_cycle", "slowdown"):
       self.assertNotIn(omitted, mpact_sum)
+
+  def test_bytes_per_cycle_only_dispatch_and_zero_io_omission(self):
+    """Tests B/cyc-only activation of Throughput table and zero-I/O omission."""
+    # Omit vlen so lower_bound/slowdown are absent; omit instret so CPI is
+    # absent; pure copy has 0 MACs so macs_per_cycle is absent -> strictly
+    # bytes_per_cycle activates ## Throughput & lower bounds.
+    bundle = make_bundle("exe", [("copy_only", False, False),
+                                 ("zero_io", False, False)])
+    bundle["target"] = {"triple": "riscv32", "zvt": False, "dtcm_kb": 32}
+    bundle["dispatches"][0]["work"] = {"read_bytes": 512, "write_bytes": 512}
+    bundle["dispatches"][1]["work"] = {
+        "read_bytes": 0,
+        "write_bytes": 0,
+        "vector_ops": {
+            "32": 16
+        },
+    }
+    records = [
+        make_record("exe",
+                    "copy_only",
+                    simulator="fpga",
+                    cycles={"kernel": 128}),
+        make_record("exe", "zero_io", simulator="fpga", cycles={"kernel": 64}),
+    ]
+    merged = report.build_report([bundle], records)
+    copy_run = merged["dispatches"][0]["runs"]["fpga"]
+    zero_run = merged["dispatches"][1]["runs"]["fpga"]
+    self.assertEqual(copy_run["bytes_per_cycle"], 8.0)
+    for absent in ("macs_per_cycle", "cpi", "slowdown"):
+      self.assertNotIn(absent, copy_run)
+    self.assertNotIn("bytes_per_cycle", zero_run)
+    # Workload B/cyc = (1024 + 0) / (128 + 64) = 5.33.
+    self.assertEqual(merged["summary"]["simulators"]["fpga"]["bytes_per_cycle"],
+                     5.33)
+    text = report.format_pretty(merged)
+    self.assertIn(
+        "- fpga: 2 dispatch runs, 0 failed, n/a cycles, 192 in the kernels, "
+        "5.33 B/cyc, 0.0% Zvt kernel cycles\n", text)
+    self.assertIn("## Throughput & lower bounds", text)
+    tp_code = (text.split("## Throughput & lower bounds\n")[1].split("```\n")
+               [1].split("\n```")[0].splitlines())
+    self.assertEqual(
+        tp_code,
+        [
+            "                                           -- slowdown --",
+            "dispatch   simulator  mac/cyc  B/cyc  cpi  comp  comp+mem",
+            "copy_only  fpga       n/a      8.00   n/a  n/a   n/a",
+            "zero_io    fpga       n/a      n/a    n/a  n/a   n/a",
+        ],
+    )
+
+    # Zero-I/O dispatch alone (with no CPI/MAC/slowdown) omits the table.
+    zero_only_bundle = make_bundle("exe", [("zero_io", False, False)])
+    zero_only_bundle["target"] = {
+        "triple": "riscv32",
+        "zvt": False,
+        "dtcm_kb": 32
+    }
+    zero_only_bundle["dispatches"][0]["work"] = {
+        "read_bytes": 0,
+        "write_bytes": 0,
+        "vector_ops": {
+            "32": 16
+        },
+    }
+    zero_only_text = report.format_pretty(
+        report.build_report([zero_only_bundle], [
+            make_record(
+                "exe", "zero_io", simulator="fpga", cycles={"kernel": 64})
+        ]))
+    self.assertNotIn("## Throughput & lower bounds", zero_only_text)
 
   def test_main_resolves_relative_paths_against_build_working_directory(self):
     """Tests report.main resolves relative CLI paths via BUILD_WORKING_DIRECTORY."""

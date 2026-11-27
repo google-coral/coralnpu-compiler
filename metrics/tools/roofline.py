@@ -24,7 +24,7 @@ with target parameters (`vlen`, `zvt`) and measured runtime counters in
     vector pipes, and `VLEN / 8` B/cycle DBus using exact rational arithmetic.
   - `attach_roofline(report)`: workload-level `work`/`lower_bound` sums,
     static and run-weighted Zvt MAC rates, Zvt kernel cycle shares, `cpi`,
-    `macs_per_cycle`, and `slowdown.{compute, compute_mem}`.
+    `macs_per_cycle`, `bytes_per_cycle`, and `slowdown.{compute, compute_mem}`.
 """
 
 from fractions import Fraction
@@ -247,7 +247,7 @@ def _weighted_zvt_mac_rate(entries):
 
 
 def _compute_run_metrics(aggregate, entries):
-  """Returns derived `cpi`, `macs_per_cycle`, and `slowdown` for |aggregate|.
+  """Returns derived `cpi`, `macs_per_cycle`, `bytes_per_cycle`, and `slowdown`.
 
   |entries| is a sequence of `(dispatch, run)` pairs contributing to
   |aggregate| (length 1 for a per-dispatch run, or all dispatches that ran on a
@@ -272,6 +272,12 @@ def _compute_run_metrics(aggregate, entries):
         for dispatch, run in entries)
     if macs > 0:
       metrics["macs_per_cycle"] = round(macs / kernel_cycles, 2)
+    io_bytes = sum(
+        run.get("runs", 0) * (dispatch["work"]["io"]["read_bytes"] +
+                              dispatch["work"]["io"]["write_bytes"])
+        for dispatch, run in entries)
+    if io_bytes > 0:
+      metrics["bytes_per_cycle"] = round(io_bytes / kernel_cycles, 2)
 
   if entries and all("lower_bound" in dispatch for dispatch, _ in entries):
     compute_bound = sum(

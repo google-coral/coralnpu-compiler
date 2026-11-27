@@ -507,6 +507,7 @@ class RooflineTest(unittest.TestCase):
     hot_mpact = report_doc["dispatches"][0]["runs"]["mpact"]
     self.assertEqual(hot_mpact["cpi"], 1.0)
     self.assertEqual(hot_mpact["macs_per_cycle"], 20.0)
+    self.assertEqual(hot_mpact["bytes_per_cycle"], 6.4)
     self.assertEqual(hot_mpact["slowdown"], {
         "compute": 0.5,
         "compute_mem": 0.42
@@ -515,11 +516,13 @@ class RooflineTest(unittest.TestCase):
     copy_verilator = report_doc["dispatches"][2]["runs"]["verilator"]
     self.assertEqual(copy_verilator["cpi"], 5.0)
     self.assertNotIn("macs_per_cycle", copy_verilator)
+    self.assertEqual(copy_verilator["bytes_per_cycle"], 2.56)
     self.assertEqual(copy_verilator["slowdown"], {"compute_mem": 6.25})
 
     # Per-simulator summary: run-weighted Zvt MAC rate = 2000 / 2500 = 0.8;
     # kernel_cycle_share = 100 / 400 = 0.25 on mpact, 300 / 1000 = 0.3 on verilator.
     # Total run-weighted bounds: comp = 2*100 + 50 + 0 = 250, mem = 2*20 + 10 + 40 = 90.
+    # Total run-weighted I/O: 2*320 + 160 + 640 = 1440 B.
     mpact_sum = report_doc["summary"]["simulators"]["mpact"]
     self.assertEqual(mpact_sum["zvt"], {
         "mac_rate": 0.8,
@@ -527,6 +530,7 @@ class RooflineTest(unittest.TestCase):
     })
     self.assertEqual(mpact_sum["cpi"], 1.0)
     self.assertEqual(mpact_sum["macs_per_cycle"], 6.25)
+    self.assertEqual(mpact_sum["bytes_per_cycle"], 3.6)
     self.assertEqual(mpact_sum["slowdown"], {
         "compute": 1.6,
         "compute_mem": 1.18
@@ -539,6 +543,7 @@ class RooflineTest(unittest.TestCase):
     })
     self.assertEqual(ver_sum["cpi"], 2.5)
     self.assertEqual(ver_sum["macs_per_cycle"], 2.5)
+    self.assertEqual(ver_sum["bytes_per_cycle"], 1.44)
     self.assertEqual(ver_sum["slowdown"], {"compute": 4.0, "compute_mem": 2.94})
 
   def test_attach_roofline_omits_on_failures_unbundled_and_non_zvt(self):
@@ -563,7 +568,7 @@ class RooflineTest(unittest.TestCase):
         target=_RVV_128,
     )
 
-    # Non-Zvt target with no zvt entries and zero bounds -> cpi only.
+    # Non-Zvt target with no zvt entries, zero bounds, and zero I/O -> cpi only.
     non_zvt = copy.deepcopy(base)
     roofline.attach_roofline(non_zvt)
     self.assertNotIn("mac_rate", non_zvt["summary"]["zvt"])
@@ -571,6 +576,9 @@ class RooflineTest(unittest.TestCase):
     self.assertNotIn("zvt", mpact_sum)
     self.assertNotIn("slowdown", mpact_sum)
     self.assertNotIn("macs_per_cycle", mpact_sum)
+    self.assertNotIn("bytes_per_cycle", mpact_sum)
+    self.assertNotIn("bytes_per_cycle",
+                     non_zvt["dispatches"][0]["runs"]["mpact"])
     self.assertEqual(mpact_sum["cpi"], 1.0)
 
     # Zvt target with no per-dispatch zvt entries emits 0.0 kernel_cycle_share,
@@ -599,14 +607,19 @@ class RooflineTest(unittest.TestCase):
         {"kernel_cycle_share": 1.0},
     )
 
-    # Failed run omits cpi, macs_per_cycle, slowdown, and simulator zvt.
+    # Failed run omits cpi, macs_per_cycle, bytes_per_cycle, slowdown, and zvt.
     failed = copy.deepcopy(base)
     failed["target"]["zvt"] = True
+    failed["dispatches"][0]["work"]["io"]["read_bytes"] = 128
     failed["dispatches"][0]["runs"]["mpact"]["failures"] = 1
     failed["summary"]["simulators"]["mpact"]["failures"] = 1
     roofline.attach_roofline(failed)
     self.assertNotIn("cpi", failed["dispatches"][0]["runs"]["mpact"])
+    self.assertNotIn("bytes_per_cycle",
+                     failed["dispatches"][0]["runs"]["mpact"])
     self.assertNotIn("cpi", failed["summary"]["simulators"]["mpact"])
+    self.assertNotIn("bytes_per_cycle",
+                     failed["summary"]["simulators"]["mpact"])
     self.assertNotIn("zvt", failed["summary"]["simulators"]["mpact"])
 
     # Unbundled dispatch omits simulator zvt while still allowing CPI.
@@ -636,19 +649,22 @@ class RooflineTest(unittest.TestCase):
     zero_kernel = copy.deepcopy(base)
     zero_kernel["target"]["zvt"] = True
     zero_kernel["dispatches"][0]["work"]["ops"]["macs"] = 64
+    zero_kernel["dispatches"][0]["work"]["io"]["read_bytes"] = 64
     zero_kernel["dispatches"][0]["lower_bound"]["compute_cycles"] = 8
     zero_kernel["dispatches"][0]["runs"]["mpact"]["cycles"]["kernel"] = 0
     zero_kernel["summary"]["simulators"]["mpact"]["cycles"]["kernel"] = 0
     roofline.attach_roofline(zero_kernel)
     zk_run = zero_kernel["dispatches"][0]["runs"]["mpact"]
     zk_sum = zero_kernel["summary"]["simulators"]["mpact"]
-    for key in ("cpi", "macs_per_cycle", "slowdown"):
+    for key in ("cpi", "macs_per_cycle", "bytes_per_cycle", "slowdown"):
       self.assertNotIn(key, zk_run)
       self.assertNotIn(key, zk_sum)
     self.assertNotIn("zvt", zk_sum)
 
     zero_instret = copy.deepcopy(base)
     zero_instret["dispatches"][0]["work"]["ops"]["macs"] = 64
+    zero_instret["dispatches"][0]["work"]["io"]["read_bytes"] = 64
+    zero_instret["dispatches"][0]["work"]["io"]["write_bytes"] = 32
     zero_instret["dispatches"][0]["lower_bound"]["compute_cycles"] = 8
     zero_instret["dispatches"][0]["runs"]["mpact"]["instret"]["kernel"] = 0
     zero_instret["summary"]["simulators"]["mpact"]["instret"]["kernel"] = 0
@@ -656,6 +672,7 @@ class RooflineTest(unittest.TestCase):
     zi_run = zero_instret["dispatches"][0]["runs"]["mpact"]
     self.assertNotIn("cpi", zi_run)
     self.assertEqual(zi_run["macs_per_cycle"], 6.4)
+    self.assertEqual(zi_run["bytes_per_cycle"], 9.6)
     self.assertEqual(zi_run["slowdown"], {"compute": 1.25, "compute_mem": 1.25})
     self.assertNotIn("cpi", zero_instret["summary"]["simulators"]["mpact"])
 
@@ -695,11 +712,14 @@ class RooflineTest(unittest.TestCase):
     )
     missing_cand_work = copy.deepcopy(mixed)
     roofline.attach_roofline(mixed)
-    # Workload work, lower_bound, macs_per_cycle, slowdown omit (incomplete).
+    # Workload work, lower_bound, macs_per_cycle, bytes_per_cycle, slowdown omit.
     self.assertNotIn("work", mixed["summary"])
     self.assertNotIn("lower_bound", mixed["summary"])
+    self.assertEqual(mixed["dispatches"][0]["runs"]["mpact"]["bytes_per_cycle"],
+                     3.2)
     mpact_sum = mixed["summary"]["simulators"]["mpact"]
     self.assertNotIn("macs_per_cycle", mpact_sum)
+    self.assertNotIn("bytes_per_cycle", mpact_sum)
     self.assertNotIn("slowdown", mpact_sum)
     # All candidates have work, and CPI / kernel_cycle_share stay present.
     self.assertEqual(mixed["summary"]["zvt"]["mac_rate"], 1.0)

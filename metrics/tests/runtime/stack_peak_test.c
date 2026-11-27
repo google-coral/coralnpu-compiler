@@ -23,57 +23,59 @@
 #include <string.h>
 
 // The memory of the fake core, at addresses [FAKE_BASE, FAKE_BASE + size).
+// Sized above 16 KiB so tests cover both single-chunk (<= 16 KiB) and
+// multi-chunk (> 16 KiB) stack transfers.
 #define FAKE_BASE 0x10000u
-static uint8_t fake_memory[0x3000];
+static uint8_t fake_memory[0x8000];
 
-// Reads the memory of the fake core.
+typedef struct fake_core_state_t {
+  uint32_t read_calls;
+  uint32_t write_calls;
+} fake_core_state_t;
+
+// Reads the memory of the fake core and counts the transfer.
 static void fake_read_mem(void *self, uint32_t address, void *data,
                           size_t size) {
-  (void)self;
+  fake_core_state_t *state = (fake_core_state_t *)self;
+  ++state->read_calls;
   memcpy(data, &fake_memory[address - FAKE_BASE], size);
 }
 
-// Writes the memory of the fake core.
+// Writes the memory of the fake core and counts the transfer.
 static void fake_write_mem(void *self, uint32_t address, const void *data,
                            size_t size) {
-  (void)self;
+  fake_core_state_t *state = (fake_core_state_t *)self;
+  ++state->write_calls;
   memcpy(&fake_memory[address - FAKE_BASE], data, size);
 }
-
-// The fake core has no cycle counter.
-static uint64_t fake_cycle_count(void *self) {
-  (void)self;
-  return 0;
-}
-
-static const iree_hal_coralnpu_core_access_t fake_core = {
-    .self = NULL,
-    .cycle_count = fake_cycle_count,
-    .read_mem = fake_read_mem,
-    .write_mem = fake_write_mem,
-};
 
 // A test case: the stack follows the heap unless |gap| is set, and the
 // firmware writes |stack_use| bytes below the end of the stack.
 typedef struct test_case_t {
   const char *name;
   bool gap;
+  uint32_t stack_offset;
+  uint32_t stack_size;
   // Bytes of dispatch data at the start of the heap.
   uint32_t heap_used;
   uint32_t stack_use;
   uint32_t expected_peak;
   bool expected_overflow;
+  uint32_t expected_writes;
+  uint32_t expected_reads;
 } test_case_t;
 
-// Heap [0x10000, 0x11000) and stack [0x11000, 0x12000); with a gap, the stack
-// starts 0x100 bytes after the end of the heap.
-static iree_hal_coralnpu_memory_stats_t make_memory(bool gap) {
+// Heap [0x10000, 0x11000) and stack [0x11000 + offset, +stack_size); with a
+// gap, the stack starts 0x100 bytes after the end of the heap.
+static iree_hal_coralnpu_memory_stats_t make_memory(bool gap,
+                                                    uint32_t stack_offset,
+                                                    uint32_t stack_size) {
   iree_hal_coralnpu_memory_stats_t memory;
   memset(&memory, 0, sizeof(memory));
   memory.heap.start = FAKE_BASE;
   memory.heap.size = 0x1000;
-  memory.stack.start = FAKE_BASE + 0x1000 + (gap ? 0x100 : 0);
-  memory.stack.size = 0x1000;
+  memory.stack.start = FAKE_BASE + 0x1000 + (gap ? 0x100 : 0) + stack_offset;
+  memory.stack.size = stack_size;
   return memory;
 }
 
@@ -81,41 +83,71 @@ static iree_hal_coralnpu_memory_stats_t make_memory(bool gap) {
 static bool run_test(const test_case_t *test) {
   // The firmware writes zeros, which differ from the paint.
   memset(fake_memory, 0, sizeof(fake_memory));
-  const iree_hal_coralnpu_memory_stats_t memory = make_memory(test->gap);
+  fake_core_state_t state = {0, 0};
+  const iree_hal_coralnpu_core_access_t core = {
+      .self = &state,
+      .read_mem = fake_read_mem,
+      .write_mem = fake_write_mem,
+  };
+  const iree_hal_coralnpu_memory_stats_t memory =
+      make_memory(test->gap, test->stack_offset, test->stack_size);
   iree_hal_coralnpu_stack_paint_t paint;
-  iree_hal_coralnpu_stack_paint(&fake_core, &memory,
+  iree_hal_coralnpu_stack_paint(&core, &memory,
                                 memory.heap.start + test->heap_used, &paint);
   const uint32_t stack_end = memory.stack.start + memory.stack.size;
-  memset(&fake_memory[stack_end - test->stack_use - FAKE_BASE], 0,
-         test->stack_use);
-  uint32_t peak = 0;
-  bool overflow = false;
-  iree_hal_coralnpu_stack_scan(&fake_core, &paint, &peak, &overflow);
-  if (peak == test->expected_peak && overflow == test->expected_overflow) {
+  if (test->stack_use > 0) {
+    memset(&fake_memory[stack_end - test->stack_use - FAKE_BASE], 0,
+           test->stack_use);
+  }
+  uint32_t peak = UINT32_MAX;
+  bool overflow = true;
+  iree_hal_coralnpu_stack_scan(&core, &paint, &peak, &overflow);
+  if (peak == test->expected_peak && overflow == test->expected_overflow &&
+      state.write_calls == test->expected_writes &&
+      state.read_calls == test->expected_reads) {
     return true;
   }
   fprintf(stderr,
-          "%s: peak=%" PRIu32 " overflow=%d, expected peak=%" PRIu32
-          " overflow=%d\n",
-          test->name, peak, overflow, test->expected_peak,
-          test->expected_overflow);
+          "%s: peak=%" PRIu32 " overflow=%d writes=%" PRIu32 " reads=%" PRIu32
+          ", expected peak=%" PRIu32 " overflow=%d writes=%" PRIu32
+          " reads=%" PRIu32 "\n",
+          test->name, peak, overflow, state.write_calls, state.read_calls,
+          test->expected_peak, test->expected_overflow, test->expected_writes,
+          test->expected_reads);
   return false;
 }
 
 int main(void) {
   static const test_case_t tests[] = {
-      {"unused", false, 0, 0, 0, false},
-      {"half", false, 0, 0x800, 0x800, false},
-      {"unaligned use", false, 0, 0x802, 0x804, false},
-      {"full with guard", false, 0, 0x1000, 0x1000, false},
-      {"overflow into guard", false, 0, 0x1080, 0x1080, true},
+      // Standard 4 KiB stack + 256 B guard fits in 1 write + 1 read.
+      {"unused", false, 0, 0x1000, 0, 0, 0, false, 1, 1},
+      {"half", false, 0, 0x1000, 0, 0x800, 0x800, false, 1, 1},
+      {"unaligned use", false, 0, 0x1000, 0, 0x802, 0x804, false, 1, 1},
+      {"full with guard", false, 0, 0x1000, 0, 0x1000, 0x1000, false, 1, 1},
+      {"overflow into guard", false, 0, 0x1000, 0, 0x1080, 0x1080, true, 1, 1},
       // The guard is the free heap, so a full heap leaves no guard and a
       // fully used stack may have overflowed.
-      {"full heap", false, 0x1000, 0x1000, 0x1000, true},
-      {"guard limited by heap", false, 0x1000 - 8, 0x1004, 0x1004, true},
+      {"full heap", false, 0, 0x1000, 0x1000, 0x1000, 0x1000, true, 1, 1},
+      {"guard limited by heap", false, 0, 0x1000, 0x1000 - 8, 0x1004, 0x1004,
+       true, 1, 1},
       // Only free heap right below the stack can be the guard area.
-      {"gap", true, 0, 0x800, 0x800, false},
-      {"full with gap", true, 0, 0x1000, 0x1000, true},
+      {"gap", true, 0, 0x1000, 0, 0x800, 0x800, false, 1, 1},
+      {"full with gap", true, 0, 0x1000, 0, 0x1000, 0x1000, true, 1, 1},
+      // Exact 16 KiB painted span (15.75 KiB stack + 256 B guard): 1 transfer.
+      {"exact 16k span", false, 0, 0x3f00, 0, 0x100, 0x100, false, 1, 1},
+      // > 16 KiB painted span (20 KiB stack + 256 B guard): 2 writes, and 2
+      // reads when unused or written only in the final chunk.
+      {"large unused", false, 0, 0x5000, 0, 0, 0, false, 2, 2},
+      {"large final chunk write", false, 0, 0x5000, 0, 0x200, 0x200, false, 2,
+       2},
+      // Early stop on a > 16 KiB stack when the first chunk is overwritten.
+      {"large first chunk write", false, 0, 0x5000, 0, 0x4800, 0x4800, false, 2,
+       1},
+      // Empty and sub-word stacks issue zero memory transfers even when free
+      // heap abuts the stack.
+      {"empty stack", false, 0, 0, 0, 0, 0, false, 0, 0},
+      {"sub-word aligned stack", false, 0, 3, 0, 0, 0, false, 0, 0},
+      {"sub-word unaligned stack", false, 1, 2, 0, 0, 0, false, 0, 0},
   };
   int failures = 0;
   for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); ++i) {

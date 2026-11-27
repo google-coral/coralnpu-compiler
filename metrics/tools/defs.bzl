@@ -12,11 +12,29 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Bazel macros and rules for CoralNPU workload reports and baseline refresh."""
+"""Bazel macros and rules for CoralNPU workload reports, baselines, and FPGA lab tarballs."""
 
 load("@bazel_skylib//lib:shell.bzl", "shell")
 load("@bazel_skylib//rules:native_binary.bzl", "native_test")
+load("@rules_pkg//pkg:providers.bzl", "PackageFilegroupInfo", "PackageFilesInfo")
+load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 load("//build_tools/bazel:bytecode_module.bzl", "coralnpu_bytecode_module")
+
+_SAFE_WORKLOAD_NAME_CHARS = (
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
+)
+
+CoralNPUWorkloadInfo = provider(
+    doc = "Metadata and compiled artifacts for a CoralNPU workload report.",
+    fields = {
+        "name": "Safe single-segment workload name (used under workloads/<name>/).",
+        "module": "Compiled .vmfb File.",
+        "compiler_metrics": "Compiler metrics .metrics.json File.",
+        "function": "Entry-point function name passed to --function.",
+        "inputs": "List of --input values for iree-run-module.",
+        "run_module_flags": "List of iree-run-module flags (including --device=coralnpu).",
+    },
+)
 
 _SIMULATOR_LIBS = {
     "verilator": "@coralnpu_hw//hw_sim:libcoralnpu_simulator_vme.so",
@@ -53,6 +71,362 @@ def _manual_tags(tags):
     if "manual" not in result:
         result.append("manual")
     return result
+
+def _strip_hw_tags(tags):
+    """Removes hardware-execution tags (`local`, `exclusive`) from |tags|."""
+    return [tag for tag in tags if tag not in ("local", "exclusive")]
+
+def _add_unique_tags(tags, extra):
+    """Returns |tags| with any missing tags from |extra| appended."""
+    return list(tags) + [tag for tag in extra if tag not in tags]
+
+def _validate_workload_name(name):
+    """Validates that |name| is a safe single-segment workload name."""
+    if not name or name in (".", "..") or name.startswith("-"):
+        fail(
+            "invalid workload name %r: must be a non-empty single-segment " % name +
+            "name not starting with '-'",
+        )
+    for ch in name.elems():
+        if ch not in _SAFE_WORKLOAD_NAME_CHARS:
+            fail(
+                "invalid workload name %r: unsupported character %r" % (name, ch),
+            )
+
+def _coralnpu_workload_impl(ctx):
+    """Emits CoralNPUWorkloadInfo and DefaultInfo for a compiled workload."""
+    return [
+        DefaultInfo(files = depset([ctx.file.module, ctx.file.compiler_metrics])),
+        CoralNPUWorkloadInfo(
+            name = ctx.attr.workload_name,
+            module = ctx.file.module,
+            compiler_metrics = ctx.file.compiler_metrics,
+            function = ctx.attr.function,
+            inputs = ctx.attr.inputs,
+            run_module_flags = ctx.attr.run_module_flags,
+        ),
+    ]
+
+_coralnpu_workload = rule(
+    implementation = _coralnpu_workload_impl,
+    attrs = {
+        "workload_name": attr.string(mandatory = True),
+        "module": attr.label(mandatory = True, allow_single_file = True),
+        "compiler_metrics": attr.label(mandatory = True, allow_single_file = True),
+        "function": attr.string(default = "main"),
+        "inputs": attr.string_list(),
+        "run_module_flags": attr.string_list(),
+    },
+)
+
+def _render_fpga_lab_run_script(infos):
+    """Returns pure-Bash run.sh content for the packaged |infos| workloads."""
+    quoted_names = " ".join([shell.quote(info.name) for info in infos])
+    lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        "",
+        'SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"',
+        'RUNNER="${SCRIPT_DIR}/bin/iree-run-module"',
+        'SIMULATOR="fpga"',
+        'COLLECT="stack,inst,mem"',
+        'OUTPUT_DIR="./results"',
+        "SELECTED=()",
+        "ALL_WORKLOADS=(%s)" % quoted_names,
+        "",
+        "usage() {",
+        "  cat <<EOF",
+        "Usage: $0 [options] [workload ...]",
+        "",
+        "Runs packaged CoralNPU workloads and collects runtime stats JSONL traces",
+        "alongside each workload's compiler metrics bundle.",
+        "",
+        "Options:",
+        "  --simulator=SIM    Simulator backend (default: fpga; also mpact)",
+        "  --collect=FIELDS   Opt-in stats collectors (default: stack,inst,mem)",
+        "  --output-dir=DIR   Output directory (default: ./results)",
+        "  --list             List packaged workloads and exit",
+        "  -h, --help         Show this help message",
+        "",
+        "Packaged workloads: ${ALL_WORKLOADS[*]}",
+        "EOF",
+        "}",
+        "",
+        'while [ "$#" -gt 0 ]; do',
+        '  case "$1" in',
+        "    --simulator=*)",
+        '      SIMULATOR="${1#*=}"',
+        "      shift",
+        "      ;;",
+        "    --simulator)",
+        '      if [ "$#" -lt 2 ]; then',
+        '        echo "error: --simulator requires a value" >&2',
+        "        exit 2",
+        "      fi",
+        '      SIMULATOR="$2"',
+        "      shift 2",
+        "      ;;",
+        "    --collect=*)",
+        '      COLLECT="${1#*=}"',
+        "      shift",
+        "      ;;",
+        "    --collect)",
+        '      if [ "$#" -lt 2 ]; then',
+        '        echo "error: --collect requires a value" >&2',
+        "        exit 2",
+        "      fi",
+        '      COLLECT="$2"',
+        "      shift 2",
+        "      ;;",
+        "    --output-dir=*)",
+        '      OUTPUT_DIR="${1#*=}"',
+        "      shift",
+        "      ;;",
+        "    --output-dir)",
+        '      if [ "$#" -lt 2 ]; then',
+        '        echo "error: --output-dir requires a value" >&2',
+        "        exit 2",
+        "      fi",
+        '      OUTPUT_DIR="$2"',
+        "      shift 2",
+        "      ;;",
+        "    --list)",
+        '      printf \'%s\\n\' "${ALL_WORKLOADS[@]}"',
+        "      exit 0",
+        "      ;;",
+        "    -h|--help)",
+        "      usage",
+        "      exit 0",
+        "      ;;",
+        "    --)",
+        "      shift",
+        '      while [ "$#" -gt 0 ]; do',
+        '        SELECTED+=("$1")',
+        "        shift",
+        "      done",
+        "      ;;",
+        "    -*)",
+        '      echo "error: unknown option: $1" >&2',
+        "      usage >&2",
+        "      exit 2",
+        "      ;;",
+        "    *)",
+        '      SELECTED+=("$1")',
+        "      shift",
+        "      ;;",
+        "  esac",
+        "done",
+        "",
+        'if [ -z "$SIMULATOR" ]; then',
+        '  echo "error: --simulator must not be empty" >&2',
+        "  exit 2",
+        "fi",
+        'if [ -z "$OUTPUT_DIR" ]; then',
+        '  echo "error: --output-dir must not be empty" >&2',
+        "  exit 2",
+        "fi",
+        "",
+        'if [ "${#SELECTED[@]}" -eq 0 ]; then',
+        '  SELECTED=("${ALL_WORKLOADS[@]}")',
+        "fi",
+        "",
+        'for w in "${SELECTED[@]}"; do',
+        "  found=0",
+        '  for known in "${ALL_WORKLOADS[@]}"; do',
+        '    if [ "$w" = "$known" ]; then',
+        "      found=1",
+        "      break",
+        "    fi",
+        "  done",
+        '  if [ "$found" -eq 0 ]; then',
+        '    echo "error: unknown workload: $w (available: ${ALL_WORKLOADS[*]})" >&2',
+        "    exit 2",
+        "  fi",
+        "done",
+        "",
+        "clear_coralnpu_env() {",
+        "  unset CORALNPU_SIMULATOR",
+        "  local var",
+        "  for var in $(compgen -v CORALNPU_STATS_ || true); do",
+        '    unset "$var"',
+        "  done",
+        "}",
+        "",
+        "run_workload() {",
+        '  local w="$1"',
+        '  local stats_file="$2"',
+        '  case "$w" in',
+    ]
+
+    for info in infos:
+        cmd = [
+            '"$RUNNER"',
+            '"--module=${SCRIPT_DIR}/workloads/%s/%s_module.vmfb"' % (
+                info.name,
+                info.name,
+            ),
+            shell.quote("--function=%s" % info.function),
+            '"--simulator=${SIMULATOR}"',
+            "--coralnpu_stats_format=json",
+            '"--coralnpu_stats_file=${stats_file}"',
+            '"--coralnpu_stats_collect=${COLLECT}"',
+        ]
+        for flag in info.run_module_flags:
+            cmd.append(shell.quote(flag))
+        for value in info.inputs:
+            cmd.append(shell.quote("--input=%s" % value))
+        lines.append("    %s)" % shell.quote(info.name))
+        lines.append("      %s" % " \\\n        ".join(cmd))
+        lines.append("      ;;")
+
+    lines.extend([
+        "    *)",
+        '      echo "error: unknown workload: $w" >&2',
+        "      return 2",
+        "      ;;",
+        "  esac",
+        "}",
+        "",
+        "clear_coralnpu_env",
+        "failed=()",
+        'for w in "${SELECTED[@]}"; do',
+        '  out_dir="${OUTPUT_DIR}/${w}"',
+        '  stats_file="${out_dir}/stats_${SIMULATOR}.jsonl"',
+        '  mkdir -p "$out_dir"',
+        '  rm -f "$stats_file"',
+        '  cp -f "${SCRIPT_DIR}/workloads/${w}/${w}.metrics.json" "${out_dir}/${w}.metrics.json"',
+        '  echo "Running ${w} on ${SIMULATOR}..." >&2',
+        '  if ! run_workload "$w" "$stats_file"; then',
+        '    echo "error: workload ${w} failed on ${SIMULATOR}" >&2',
+        '    failed+=("$w")',
+        "  fi",
+        "done",
+        "",
+        'if [ "${#failed[@]}" -gt 0 ]; then',
+        '  echo "Failed workloads (${#failed[@]}/${#SELECTED[@]}): ${failed[*]}" >&2',
+        "  exit 1",
+        "fi",
+        "",
+        'echo "Wrote results to ${OUTPUT_DIR}/"',
+        'echo "To render reports locally after copying ${OUTPUT_DIR}/ back:"',
+        'for w in "${SELECTED[@]}"; do',
+        "  printf '  bazel run --config=dev //metrics/tools:report -- --compiler-metrics %q --runtime-stats %q\\n' \\",
+        '    "${OUTPUT_DIR}/${w}/${w}.metrics.json" "${OUTPUT_DIR}/${w}/stats_${SIMULATOR}.jsonl"',
+        "done",
+    ])
+    return "\n".join(lines) + "\n"
+
+def _coralnpu_fpga_lab_stage_impl(ctx):
+    """Validates workloads, writes pure-Bash run.sh, and stages files for pkg_tar."""
+    if not ctx.attr.workloads:
+        fail("coralnpu_fpga_lab_tar requires a non-empty workloads list")
+
+    infos = []
+    seen = {}
+    for target in ctx.attr.workloads:
+        info = target[CoralNPUWorkloadInfo]
+        _validate_workload_name(info.name)
+        if info.name in seen:
+            fail(
+                "duplicate workload name %r in coralnpu_fpga_lab_tar" %
+                info.name,
+            )
+        seen[info.name] = True
+        infos.append(info)
+
+    script = ctx.actions.declare_file(ctx.label.name + "_run.sh")
+    ctx.actions.write(
+        output = script,
+        content = _render_fpga_lab_run_script(infos),
+        is_executable = True,
+    )
+
+    exec_map = {
+        "bin/iree-run-module": ctx.file.run_module,
+        "run.sh": script,
+    }
+    data_map = {}
+    all_files = [ctx.file.run_module, script]
+    for info in infos:
+        data_map["workloads/%s/%s_module.vmfb" % (info.name, info.name)] = info.module
+        data_map["workloads/%s/%s.metrics.json" % (info.name, info.name)] = (
+            info.compiler_metrics
+        )
+        all_files.extend([info.module, info.compiler_metrics])
+
+    return [
+        DefaultInfo(files = depset(all_files)),
+        PackageFilegroupInfo(
+            pkg_files = [
+                (
+                    PackageFilesInfo(
+                        dest_src_map = exec_map,
+                        attributes = {"mode": "0755"},
+                    ),
+                    ctx.label,
+                ),
+                (
+                    PackageFilesInfo(
+                        dest_src_map = data_map,
+                        attributes = {"mode": "0644"},
+                    ),
+                    ctx.label,
+                ),
+            ],
+            pkg_dirs = [],
+            pkg_symlinks = [],
+        ),
+    ]
+
+_coralnpu_fpga_lab_stage = rule(
+    implementation = _coralnpu_fpga_lab_stage_impl,
+    attrs = {
+        "workloads": attr.label_list(
+            mandatory = True,
+            providers = [CoralNPUWorkloadInfo],
+        ),
+        "run_module": attr.label(
+            mandatory = True,
+            allow_single_file = True,
+        ),
+    },
+)
+
+def coralnpu_fpga_lab_tar(
+        name,
+        workloads,
+        run_module = "//tools:iree-run-module-static",
+        tags = []):
+    """Packages 1 or more CoralNPU workloads into a zero-Python FPGA lab tarball.
+
+    Every emitted target is tagged `manual` (stripping `ci`, `local`, and
+    `exclusive`) so wildcard builds never pull LGPL-2.1 `@libftdi1`/`@libusb`
+    or the static configuration transition into CI or release packages.
+
+    Args:
+      name: Name of the resulting `pkg_tar` target (`<name>.tar.gz`).
+      workloads: Non-empty list of targets providing `CoralNPUWorkloadInfo`
+        (such as `<workload>_workload` emitted by `coralnpu_workload_report`).
+      run_module: Runner binary staged as `bin/iree-run-module` (defaults to
+        `//tools:iree-run-module-static`; overridable in CI tests).
+      tags: Additional tags (`ci`, `local`, `exclusive` stripped; `manual`
+        always added).
+    """
+    tar_tags = _manual_tags(_strip_hw_tags(tags))
+    stage_name = "%s_stage" % name
+    _coralnpu_fpga_lab_stage(
+        name = stage_name,
+        workloads = workloads,
+        run_module = run_module,
+        tags = tar_tags,
+        visibility = ["//visibility:private"],
+    )
+    pkg_tar(
+        name = name,
+        srcs = [":%s" % stage_name],
+        extension = "tar.gz",
+        tags = tar_tags,
+    )
 
 def _runfiles_preamble():
     """Returns Bash preamble lines establishing the `bazel run` runfiles contract."""
@@ -260,8 +634,12 @@ def coralnpu_workload_report(
     the bundles and the stats with metrics/tools/report.py. It prints the
     report and writes report.md, report.json, and (when |baseline| differs)
     diff.md to its undeclared outputs
-    (bazel-testlogs/<package>/<name>/test.outputs/). When |baseline| is set,
-    it also emits a `manual` `<name>_update_baseline` target for `bazel run`.
+    (bazel-testlogs/<package>/<name>/test.outputs/). Always emits an Apache-2.0
+    `<name>_workload` target providing `CoralNPUWorkloadInfo`. When |baseline|
+    is set, also emits a `manual` `<name>_update_baseline` target for
+    `bazel run`. When `"fpga"` is in |simulators|, scopes `local`/`exclusive`
+    tags strictly to `native_test` and auto-emits a `manual` `<name>_lab_tar`
+    target via `coralnpu_fpga_lab_tar`.
 
     Args:
       name: Name of the test, and base name of the other targets.
@@ -283,17 +661,34 @@ def coralnpu_workload_report(
         fail("simulators must be a non-empty list")
 
     metrics = "%s.metrics.json" % name
+    is_fpga = "fpga" in simulators
+
+    # Keep compilation, workload metadata, lab tarballs, and updaters sandboxed
+    # even when callers pass hardware tags (`local`, `exclusive`) for FPGA runs.
+    compile_tags = _strip_hw_tags(tags) if is_fpga else list(tags)
+
     coralnpu_bytecode_module(
         name = "%s_module" % name,
         src = src,
         flags = ["--iree-hal-target-device=coralnpu"] + compiler_flags,
         metrics_name = metrics,
         deps = deps,
-        tags = tags,
+        tags = compile_tags,
         visibility = ["//visibility:private"],
     )
 
     effective_flags = ["--device=coralnpu"] + run_module_flags
+    _coralnpu_workload(
+        name = "%s_workload" % name,
+        workload_name = name,
+        module = ":%s_module.vmfb" % name,
+        compiler_metrics = ":%s" % metrics,
+        function = function,
+        inputs = inputs,
+        run_module_flags = effective_flags,
+        tags = compile_tags,
+    )
+
     sim_libs = _simulator_libs(simulators)
     args = [
         "--run-module=$(rootpath @iree_core//tools:iree-run-module)",
@@ -316,7 +711,7 @@ def coralnpu_workload_report(
         "simulator=%s" % sim
         for sim in simulators
     ]
-    all_tags = tags + [tag for tag in default_tags if tag not in tags]
+    all_tags = _add_unique_tags(tags, default_tags)
 
     if baseline != None:
         _validate_baseline(baseline)
@@ -328,13 +723,16 @@ def coralnpu_workload_report(
         hints = [
             "bazel run --config=dev %s:%s_update_baseline" % (pkg_label, name),
         ]
-        if "fpga" in simulators:
+        if is_fpga:
             hints.append(
                 "bazel run --config=dev //metrics/tools:baseline -- update " +
                 "<report.json> --output %s" % baseline_rel,
             )
         args += [shell.quote("--update-hint=%s" % hint) for hint in hints]
 
+        update_tags = _manual_tags(
+            _strip_hw_tags(all_tags) if is_fpga else all_tags,
+        )
         _coralnpu_update_baseline(
             name = "%s_update_baseline" % name,
             module = ":%s_module.vmfb" % name,
@@ -345,14 +743,24 @@ def coralnpu_workload_report(
             run_module_flags = effective_flags,
             inputs = inputs,
             baseline_path = baseline_rel,
-            tags = _manual_tags(all_tags),
+            tags = update_tags,
         )
 
+    test_tags = (
+        _add_unique_tags(_manual_tags(all_tags), ["local", "exclusive"]) if is_fpga else all_tags
+    )
     native_test(
         name = name,
         src = "//metrics/tools:workload_report",
         args = args,
         data = data,
         timeout = timeout,
-        tags = all_tags,
+        tags = test_tags,
     )
+
+    if is_fpga:
+        coralnpu_fpga_lab_tar(
+            name = "%s_lab_tar" % name,
+            workloads = [":%s_workload" % name],
+            tags = compile_tags,
+        )

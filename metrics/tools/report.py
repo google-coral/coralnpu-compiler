@@ -27,8 +27,8 @@ dispatch name), and reports, per dispatch and for the whole workload:
   - the tile grid of the root op;
   - the compiler IR static work and ideal hardware cycle lower bounds;
   - the static and MAC-weighted Zvt lowering rates, Zvt kernel cycle share,
-    achieved MAC/cycle, CPI, non-kernel launch share, and slowdowns over ideal
-    hardware bounds;
+    achieved MAC/cycle and logical I/O B/cycle, CPI, non-kernel launch share,
+    and slowdowns over ideal hardware bounds;
   - optional whole-dispatch dynamic instruction mix and core data memory
     traffic from tracing-capable simulators.
 Prints the report as markdown (--format=pretty) or as one JSON document
@@ -53,8 +53,8 @@ The JSON document has these keys:
                dispatches of the bundles; work and lower_bound sum across all
                bundled dispatches when complete; simulators is {<simulator>:
                {runs, failures, cycles, instret, inst_mix, mem_traffic, memory,
-               zvt?, cpi?, macs_per_cycle?, slowdown?}}, over the runs of all
-               the dispatches
+               zvt?, cpi?, macs_per_cycle?, bytes_per_cycle?, slowdown?}}, over
+               the runs of all the dispatches
 A run aggregates the stats records of one dispatch on one simulator:
   runs, failures   the number of records, and of the failed ones
   cycles           {total, kernel}: sums over the runs
@@ -67,6 +67,8 @@ A run aggregates the stats records of one dispatch on one simulator:
                    runs
   cpi              cycles.kernel / instret.kernel (when failures == 0)
   macs_per_cycle   (runs * work.ops.macs) / cycles.kernel (when failures == 0)
+  bytes_per_cycle  (runs * (read_bytes + write_bytes)) / cycles.kernel
+                   (when failures == 0)
   slowdown         {compute?, compute_mem?}: kernel / ideal cycle lower bounds
 A sum or per-run mean is left out unless all the runs that it covers reported
 the value (inst_mix and mem_traffic require atomic completeness across all 11
@@ -535,6 +537,8 @@ def _format_simulator_summary(simulator, summary):
     parts.append(f"CPI {_rate(summary['cpi'])}")
   if "macs_per_cycle" in summary:
     parts.append(f"{_rate(summary['macs_per_cycle'])} MAC/cyc")
+  if "bytes_per_cycle" in summary:
+    parts.append(f"{_rate(summary['bytes_per_cycle'])} B/cyc")
   sim_zvt = summary.get("zvt", {})
   if "mac_rate" in sim_zvt:
     parts.append(f"{_percent(sim_zvt['mac_rate'])} Zvt MACs")
@@ -670,7 +674,7 @@ def _static_work_rows(report, names):
 
 def _throughput_rows(report, names):
   """Returns rows for `## Throughput & lower bounds`, filtered to active sims."""
-  metric_keys = ("macs_per_cycle", "cpi", "slowdown")
+  metric_keys = ("macs_per_cycle", "bytes_per_cycle", "cpi", "slowdown")
   active_sims = {
       simulator for dispatch in report["dispatches"]
       for simulator, run in dispatch.get("runs", {}).items()
@@ -689,6 +693,7 @@ def _throughput_rows(report, names):
           name,
           simulator,
           _rate(run.get("macs_per_cycle")),
+          _rate(run.get("bytes_per_cycle")),
           _rate(run.get("cpi")),
           _slowdown(slowdown.get("compute")),
           _slowdown(slowdown.get("compute_mem")),
@@ -801,14 +806,18 @@ def format_pretty(report):
   if throughput_rows:
     out.append("\n## Throughput & lower bounds\n\n")
     out.append(
-        "Measured kernel throughput and CPI (left) vs. slowdown over ideal "
-        "cycle lower bounds (right; kernel / bound, lower is better; < 1.0x "
-        "on comp+mem indicates compute/memory overlap).\n\n")
+        "Measured kernel throughput (MAC/cyc, logical I/O B/cyc) and CPI "
+        "(left) vs. slowdown over ideal cycle lower bounds (right; kernel / "
+        "bound, lower is better; < 1.0x on comp+mem indicates compute/memory "
+        "overlap).\n\n")
     out.append(
         format_table(
-            ["dispatch", "simulator", "mac/cyc", "cpi", "comp", "comp+mem"],
+            [
+                "dispatch", "simulator", "mac/cyc", "B/cyc", "cpi", "comp",
+                "comp+mem"
+            ],
             throughput_rows,
-            groups=(("slowdown", 4, 5),),
+            groups=(("slowdown", 5, 6),),
         ))
   inst_rows = _telemetry_rows(report,
                               names,

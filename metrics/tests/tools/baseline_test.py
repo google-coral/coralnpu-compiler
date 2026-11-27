@@ -389,6 +389,7 @@ class BaselineTest(unittest.TestCase):
         "memory.stack_overflow",
         "cpi",
         "macs_per_cycle",
+        "bytes_per_cycle",
         "slowdown.compute",
         "slowdown.compute_mem",
     }
@@ -400,7 +401,7 @@ class BaselineTest(unittest.TestCase):
     self.assertNotIn("work", base_dispatch)
     self.assertNotIn("lower_bound", base_dispatch)
     base_run = base_dispatch["runs"]["mpact"]
-    for dropped in ("cpi", "macs_per_cycle", "slowdown"):
+    for dropped in ("cpi", "macs_per_cycle", "bytes_per_cycle", "slowdown"):
       self.assertNotIn(dropped, base_run)
 
   def test_ddr_ratchet_and_unratcheted_inst_mix_and_tcm_traffic(self):

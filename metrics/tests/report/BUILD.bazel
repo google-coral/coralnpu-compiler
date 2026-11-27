@@ -28,18 +28,36 @@ package(
     licenses = ["notice"],  # Apache 2.0
 )
 
+_MLP_F32_INPUTS = [
+    "16x64xf32=1",
+    "64x32xf32=0.5",
+    "32xf32=0.25",
+    "32x16xf32=-0.1",
+]
+
 # A small model with two dispatches: Zvt matmuls with RVV epilogues.
 coralnpu_workload_report(
     name = "mlp_f32",
     src = "mlp_f32.mlir",
     baseline = "mlp_f32.baseline.json",
-    inputs = [
-        "16x64xf32=1",
-        "64x32xf32=0.5",
-        "32xf32=0.25",
-        "32x16xf32=-0.1",
-    ],
+    inputs = _MLP_F32_INPUTS,
     tags = ["ci"],
+)
+
+# High-memory FPGA variant of mlp_f32 (also emits manual :mlp_f32_fpga_lab_tar).
+coralnpu_workload_report(
+    name = "mlp_f32_fpga",
+    src = "mlp_f32.mlir",
+    compiler_flags = [
+        "--coralnpu-dtcm-size-kb=1024",
+        "--coralnpu-linker-script-path=$(execpath //crt:coralnpu_tcm_highmem.ld)",
+        # Bind only used ranges; the runtime copies writable bindings per dispatch.
+        "--iree-scheduling-optimize-bindings=false",
+    ],
+    inputs = _MLP_F32_INPUTS,
+    simulators = ["fpga"],
+    tags = ["manual"],
+    deps = ["//crt:coralnpu_tcm_highmem.ld"],
 )
 
 coralnpu_update_baselines_suite(

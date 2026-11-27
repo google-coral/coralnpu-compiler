@@ -59,7 +59,8 @@ cc_test(
     ],
 )
 
-# Checks that simulator_inline annotates abnormal failures with core CSRs.
+# Checks simulator_inline staging, cycle/mailbox hooks, and core-state failure
+# annotations.
 cc_test(
     name = "simulator_inline_test",
     srcs = ["simulator_inline_test.cc"],
@@ -70,12 +71,14 @@ cc_test(
     deps = [
         ":test_utils",
         "//crt:coralnpu_dispatch_hdrs",
+        "//runtime/driver:coralnpu",
         "//runtime/driver:run_hooks",
         "//runtime/sim:simulation",
         "//runtime/sim:simulator",
         "@coralnpu_hw//hw_sim:coralnpu_simulator_headers",
         "@iree_core//runtime/src/iree/base",
         "@iree_core//runtime/src/iree/hal/local:executable_library",
+        "@iree_core//runtime/src/iree/hal/local/elf:elf_module",
     ],
 )
 

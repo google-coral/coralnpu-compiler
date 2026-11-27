@@ -24,11 +24,6 @@
 #include "runtime/sim/simulator_api.h"
 #include "runtime/sim/simulator_elf_loader.h"
 
-// Returns the cycle counter of the simulator |self| to the run hooks.
-static uint64_t iree_hal_coralnpu_simulator_cycle_count(void* self) {
-  return coralnpu_simulator_get_cycle_count((coralnpu_simulator_t*)self);
-}
-
 // Reads the memory of the simulator |self| for the run hooks.
 static void iree_hal_coralnpu_simulator_read_mem(void* self, uint32_t address,
                                                  void* data, size_t size) {
@@ -64,7 +59,6 @@ static iree_hal_coralnpu_core_access_t iree_hal_coralnpu_simulator_core_access(
     coralnpu_simulator_t* sim) {
   iree_hal_coralnpu_core_access_t core = {
       .self = sim,
-      .cycle_count = iree_hal_coralnpu_simulator_cycle_count,
       .read_mem = iree_hal_coralnpu_simulator_read_mem,
       .write_mem = iree_hal_coralnpu_simulator_write_mem,
       .set_trace_callback = iree_hal_coralnpu_simulator_set_trace_callback,
@@ -101,6 +95,9 @@ static iree_status_t iree_hal_coralnpu_allocate(uint32_t* cursor,
 #define IREE_HAL_CORALNPU_DDR_END 0xC0000000u
 #define IREE_HAL_CORALNPU_STAGING_RESERVE (128u * 1024 * 1024)
 
+// Nexus FPGA SPI/TL-UL data beat size; beat-aligned writes avoid RMW reads.
+#define IREE_HAL_CORALNPU_BUS_BEAT_BYTES 16u
+
 #if CORALNPU_DMA_TRACE_CAPACITY > 0
 // Computed in 64-bit so large ADDR/CAPACITY values cannot wrap 32-bit before
 // the static_assert below.
@@ -112,6 +109,11 @@ _Static_assert(CORALNPU_DMA_TRACE_ADDR >= IREE_HAL_CORALNPU_DDR_BASE &&
                        IREE_HAL_CORALNPU_DDR_END -
                            IREE_HAL_CORALNPU_STAGING_RESERVE,
                "DMA trace region must stay in DDR below the staging reserve");
+_Static_assert(
+    (CORALNPU_DMA_TRACE_ADDR & (IREE_HAL_CORALNPU_BUS_BEAT_BYTES - 1u)) == 0 &&
+        IREE_HAL_CORALNPU_DMA_TRACE_END - (uint64_t)CORALNPU_DMA_TRACE_ADDR >=
+            IREE_HAL_CORALNPU_BUS_BEAT_BYTES,
+    "DMA trace region must be 16-byte aligned and at least 16 bytes");
 #define IREE_HAL_CORALNPU_DDR_START \
   ((uint32_t)((IREE_HAL_CORALNPU_DMA_TRACE_END + 63u) & ~63ull))
 #else
@@ -169,6 +171,58 @@ static iree_status_t iree_hal_coralnpu_annotate_core_state(
 #endif  // IREE_STATUS_FEATURE_ANNOTATIONS
 }
 
+// Packs push constants, binding pointers, and binding lengths into one stack
+// buffer and writes them to |metadata_addr| in a single call. When
+// |metadata_addr| is 16-byte aligned and the rounded length fits below
+// |heap_end_addr|, zero-pads the wire transfer to a 16-byte beat so
+// SpiMaster::v2_write_data avoids RMW SPI reads without advancing heap_cursor.
+// Because workgroup local memory is 64-byte aligned (a multiple of the 16-byte
+// beat), any 16-byte-padded write stays strictly below local_memory_addr too.
+static void iree_hal_coralnpu_write_heap_metadata(
+    coralnpu_simulator_t* sim, uint32_t metadata_addr, uint32_t heap_end_addr,
+    const iree_hal_executable_dispatch_state_v0_t* dispatch_state,
+    const uint32_t* binding_addresses, const uint32_t* binding_sizes) {
+  const size_t constants_size =
+      (size_t)dispatch_state->constant_count * sizeof(uint32_t);
+  const size_t binding_table_size =
+      (size_t)dispatch_state->binding_count * sizeof(uint32_t);
+  const size_t metadata_size = constants_size + 2 * binding_table_size;
+  if (metadata_size == 0) return;
+
+  _Static_assert(
+      (IREE_HAL_CORALNPU_BUS_BEAT_BYTES % sizeof(uint32_t)) == 0 &&
+          (IREE_HAL_CORALNPU_BUS_BEAT_BYTES &
+           (IREE_HAL_CORALNPU_BUS_BEAT_BYTES - 1u)) == 0,
+      "bus beat size must be a power-of-two multiple of 32-bit words");
+  enum {
+    kBeatWords = IREE_HAL_CORALNPU_BUS_BEAT_BYTES / sizeof(uint32_t),
+    kMaxMetadataWords = IREE_HAL_EXECUTABLE_MAX_CONSTANT_COUNT +
+                        2 * IREE_HAL_EXECUTABLE_MAX_BINDING_COUNT,
+    kPaddedMetadataWords =
+        ((kMaxMetadataWords + kBeatWords - 1u) / kBeatWords) * kBeatWords,
+  };
+  uint32_t metadata[kPaddedMetadataWords] = {0};
+  size_t words = 0;
+  if (constants_size != 0) {
+    memcpy(&metadata[words], dispatch_state->constants, constants_size);
+    words += dispatch_state->constant_count;
+  }
+  if (binding_table_size != 0) {
+    memcpy(&metadata[words], binding_addresses, binding_table_size);
+    words += dispatch_state->binding_count;
+    memcpy(&metadata[words], binding_sizes, binding_table_size);
+  }
+
+  size_t write_size = metadata_size;
+  const size_t aligned_size =
+      iree_host_align(metadata_size, IREE_HAL_CORALNPU_BUS_BEAT_BYTES);
+  if ((metadata_addr & (IREE_HAL_CORALNPU_BUS_BEAT_BYTES - 1u)) == 0 &&
+      (uint64_t)metadata_addr + aligned_size <= heap_end_addr) {
+    write_size = aligned_size;
+  }
+  coralnpu_simulator_write_mem(sim, metadata_addr, metadata, write_size);
+}
+
 iree_status_t iree_hal_simulator_issue_dispatch_inline(
     coralnpu_simulator_t* sim, iree_const_byte_span_t dispatch_image,
     const iree_hal_executable_dispatch_state_v0_t* dispatch_state,
@@ -176,8 +230,18 @@ iree_status_t iree_hal_simulator_issue_dispatch_inline(
     iree_host_size_t local_memory_size,
     const iree_hal_coralnpu_run_hooks_t* hooks) {
   IREE_ASSERT_ARGUMENT(dispatch_state);
-  IREE_ASSERT_LE(dispatch_state->binding_count,
-                 IREE_HAL_EXECUTABLE_MAX_BINDING_COUNT);
+  if (dispatch_state->constant_count > IREE_HAL_EXECUTABLE_MAX_CONSTANT_COUNT) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "dispatch uses %" PRIu16 " constants but only %d are supported",
+        dispatch_state->constant_count, IREE_HAL_EXECUTABLE_MAX_CONSTANT_COUNT);
+  }
+  if (dispatch_state->binding_count > IREE_HAL_EXECUTABLE_MAX_BINDING_COUNT) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "dispatch uses %" PRIu8 " bindings but only %d are supported",
+        dispatch_state->binding_count, IREE_HAL_EXECUTABLE_MAX_BINDING_COUNT);
+  }
 
   iree_hal_coralnpu_simulator_elf_layout_t elf_layout;
 
@@ -206,7 +270,7 @@ iree_status_t iree_hal_simulator_issue_dispatch_inline(
   request.workgroup_count_z = dispatch_state->workgroup_count_z;
 
   request.max_concurrency = dispatch_state->max_concurrency;
-  request.push_constant_count = dispatch_state->constant_count;
+  request.push_constant_count = (uint8_t)dispatch_state->constant_count;
   request.binding_count = dispatch_state->binding_count;
   request.ordinal = (uint32_t)ordinal;
 
@@ -214,24 +278,24 @@ iree_status_t iree_hal_simulator_issue_dispatch_inline(
 
   const size_t constants_size =
       (size_t)dispatch_state->constant_count * sizeof(uint32_t);
-  if (dispatch_state->constant_count != 0) {
-    IREE_RETURN_IF_ERROR(iree_hal_coralnpu_allocate(
-        &heap_cursor, elf_layout.heap_end_addr, 4, constants_size,
-        "firmware heap", &request.push_constants_addr));
-    coralnpu_simulator_write_mem(sim, request.push_constants_addr,
-                                 dispatch_state->constants, constants_size);
-  }
-
   const size_t binding_table_size =
       (size_t)dispatch_state->binding_count * sizeof(uint32_t);
-  if (dispatch_state->binding_count != 0) {
+  const size_t metadata_size = constants_size + 2 * binding_table_size;
+  uint32_t metadata_addr = 0;
+  if (metadata_size != 0) {
     IREE_RETURN_IF_ERROR(iree_hal_coralnpu_allocate(
-        &heap_cursor, elf_layout.heap_end_addr, 4, binding_table_size,
-        "firmware heap", &request.binding_ptrs_addr));
-
-    IREE_RETURN_IF_ERROR(iree_hal_coralnpu_allocate(
-        &heap_cursor, elf_layout.heap_end_addr, 4, binding_table_size,
-        "firmware heap", &request.binding_lengths_addr));
+        &heap_cursor, elf_layout.heap_end_addr, 4, metadata_size,
+        "firmware heap", &metadata_addr));
+    uint32_t offset = 0;
+    if (constants_size != 0) {
+      request.push_constants_addr = metadata_addr + offset;
+      offset += (uint32_t)constants_size;
+    }
+    if (binding_table_size != 0) {
+      request.binding_ptrs_addr = metadata_addr + offset;
+      offset += (uint32_t)binding_table_size;
+      request.binding_lengths_addr = metadata_addr + offset;
+    }
   }
 
   // Without local memory, the address and the size in the request stay 0.
@@ -247,9 +311,10 @@ iree_status_t iree_hal_simulator_issue_dispatch_inline(
   }
 
 #if CORALNPU_DMA_TRACE_CAPACITY > 0
-  // DDR outlives the dispatch, so reset the trace count.
+  // DDR outlives the dispatch, so reset the trace count (zeroing one full
+  // 16-byte beat avoids an RMW SPI read on FPGA).
   iree_hal_coralnpu_simulator_zero_mem(sim, CORALNPU_DMA_TRACE_ADDR,
-                                       sizeof(uint32_t));
+                                       IREE_HAL_CORALNPU_BUS_BEAT_BYTES);
 #endif  // CORALNPU_DMA_TRACE_CAPACITY > 0
 
   // Cache read-only bindings in simulated DDR across dispatches on |sim|.
@@ -347,25 +412,26 @@ iree_status_t iree_hal_simulator_issue_dispatch_inline(
     binding_sizes[i] = (uint32_t)binding_length;
   }
 
-  if (dispatch_state->binding_count != 0) {
-    coralnpu_simulator_write_mem(sim, request.binding_ptrs_addr,
-                                 binding_addresses, binding_table_size);
-    coralnpu_simulator_write_mem(sim, request.binding_lengths_addr,
-                                 binding_sizes, binding_table_size);
-  }
+  iree_hal_coralnpu_write_heap_metadata(
+      sim, metadata_addr, elf_layout.heap_end_addr, dispatch_state,
+      binding_addresses, binding_sizes);
 
   coralnpu_simulator_write_mem(sim, elf_layout.dispatch_request_addr, &request,
                                sizeof(request));
 
   iree_hal_coralnpu_run_t run = {
       .core = iree_hal_coralnpu_simulator_core_access(sim),
-      .dispatch_request_addr = elf_layout.dispatch_request_addr,
       .heap_cursor = heap_cursor,
       .ddr_start = IREE_HAL_CORALNPU_DDR_START,
       .ddr_size = IREE_HAL_CORALNPU_DDR_END - IREE_HAL_CORALNPU_DDR_START,
   };
   if (hooks && hooks->before_run) hooks->before_run(hooks->self, &run);
+  // Sample host cycles strictly around coralnpu_simulator_run (after before_run
+  // and before any post-run read_mem) because Verilator advances cycles on
+  // memory reads and writes.
+  const uint64_t cycle_start = coralnpu_simulator_get_cycle_count(sim);
   const bool halted = coralnpu_simulator_run(sim, elf_layout.start_pc);
+  const uint64_t cycle_end = coralnpu_simulator_get_cycle_count(sim);
   // Clear callbacks registered by before_run immediately after the core stops
   // so collector pointers never dangle across reused simulator instances.
   coralnpu_simulator_set_trace_callback(sim, /*callback=*/NULL,
@@ -373,15 +439,20 @@ iree_status_t iree_hal_simulator_issue_dispatch_inline(
   coralnpu_simulator_set_memory_access_callback(sim, /*callback=*/NULL,
                                                 /*user_data=*/NULL);
   run.halted = halted;
+  if (cycle_end > cycle_start) {
+    run.cycles = cycle_end - cycle_start;
+  }
+  if (halted) {
+    coralnpu_simulator_read_mem(sim, elf_layout.dispatch_request_addr, &request,
+                                sizeof(request));
+    run.dispatch_request = &request;
+  }
   if (hooks && hooks->after_run) hooks->after_run(hooks->self, &run);
   if (!halted) {
     return iree_hal_coralnpu_annotate_core_state(
         sim,
         iree_make_status(IREE_STATUS_INTERNAL, "CoralNPU core did not halt"));
   }
-
-  coralnpu_simulator_read_mem(sim, elf_layout.dispatch_request_addr, &request,
-                              sizeof(request));
 
   if (request.magic != CORALNPU_DISPATCH_MAGIC ||
       request.version != CORALNPU_DISPATCH_VERSION) {

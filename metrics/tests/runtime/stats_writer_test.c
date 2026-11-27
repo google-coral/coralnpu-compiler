@@ -45,20 +45,6 @@
 
 #define CHECK_OK(expr) CHECK(iree_status_consume_code(expr) == IREE_STATUS_OK)
 
-// Minimal fake cycle counter to exercise begin_dispatch/before_run/after_run.
-typedef struct fake_clock_t {
-  uint64_t cycles;
-  uint64_t delta;
-} fake_clock_t;
-
-// Returns the current fake cycle count and advances it by |delta|.
-static uint64_t fake_cycle_count(void *self) {
-  fake_clock_t *clock = (fake_clock_t *)self;
-  const uint64_t value = clock->cycles;
-  clock->cycles += clock->delta;
-  return value;
-}
-
 // Returns a verified writable temp directory (TEST_TMPDIR if valid, else /tmp).
 static const char *get_temp_dir(void) {
   const char *env_dir = getenv("TEST_TMPDIR");
@@ -113,11 +99,10 @@ static bool run_fake_dispatch(const iree_hal_coralnpu_dispatch_observer_t *obs,
     return false;
   }
 
-  fake_clock_t clock = {.cycles = 10, .delta = cycles};
-  // Leave halted=false so stats_collector only reads cycle_count (no mailbox).
+  // Pass backend-sampled cycles directly; halted=false skips mailbox counters.
   const iree_hal_coralnpu_run_t run = {
-      .core = {.self = &clock, .cycle_count = fake_cycle_count},
       .halted = false,
+      .cycles = cycles,
   };
   if (hooks.before_run) hooks.before_run(hooks.self, &run);
   if (hooks.after_run) hooks.after_run(hooks.self, &run);

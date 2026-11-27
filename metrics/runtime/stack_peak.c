@@ -19,7 +19,9 @@
 #include "iree/base/api.h"
 
 // Number of 32-bit words in each chunk used to paint and scan the stack.
-#define IREE_HAL_CORALNPU_STACK_CHUNK_WORDS 64u
+// 16 KiB (matching simulator_elf_loader.c) covers standard 4–8 KiB stacks plus
+// the 256 B guard in one contiguous transfer.
+#define IREE_HAL_CORALNPU_STACK_CHUNK_WORDS 4096u
 
 void iree_hal_coralnpu_stack_paint(
     const iree_hal_coralnpu_core_access_t* core,
@@ -31,8 +33,9 @@ void iree_hal_coralnpu_stack_paint(
   const uint32_t free_start =
       (iree_max(heap_cursor, memory->heap.start) + 3u) & ~3u;
   uint32_t start = stack_start;
-  // Only free heap right below the stack can be the guard area.
-  if (memory->heap.start + memory->heap.size == memory->stack.start &&
+  // Only free heap right below a non-empty stack can be the guard area.
+  if (stack_start < end &&
+      memory->heap.start + memory->heap.size == memory->stack.start &&
       free_start < stack_start) {
     start -=
         iree_min(IREE_HAL_CORALNPU_STACK_GUARD_SIZE, stack_start - free_start);
@@ -40,9 +43,12 @@ void iree_hal_coralnpu_stack_paint(
   out_paint->start = start;
   out_paint->stack_start = stack_start;
   out_paint->end = end;
+  if (start >= end) return;
 
   uint32_t paint[IREE_HAL_CORALNPU_STACK_CHUNK_WORDS];
-  for (size_t i = 0; i < IREE_ARRAYSIZE(paint); ++i) {
+  const size_t fill_words = iree_min((size_t)((end - start) / sizeof(uint32_t)),
+                                     IREE_ARRAYSIZE(paint));
+  for (size_t i = 0; i < fill_words; ++i) {
     paint[i] = IREE_HAL_CORALNPU_STACK_PAINT;
   }
   // Repeat the paint buffer over [start, end).
@@ -56,6 +62,12 @@ void iree_hal_coralnpu_stack_paint(
 void iree_hal_coralnpu_stack_scan(const iree_hal_coralnpu_core_access_t* core,
                                   const iree_hal_coralnpu_stack_paint_t* paint,
                                   uint32_t* out_peak, bool* out_overflow) {
+  if (paint->start >= paint->end) {
+    *out_peak = 0;
+    *out_overflow = false;
+    return;
+  }
+
   uint32_t actual[IREE_HAL_CORALNPU_STACK_CHUNK_WORDS];
   // The stack grows down from |end|, so scan up from the bottom and stop at
   // the first overwritten word.
@@ -79,6 +91,5 @@ void iree_hal_coralnpu_stack_scan(const iree_hal_coralnpu_core_access_t* core,
   // overflow past the bottom of the stack, so report it as an overflow.
   const bool has_guard = paint->start != paint->stack_start;
   *out_overflow = lowest_written < paint->stack_start ||
-                  (!has_guard && paint->start != paint->end &&
-                   lowest_written == paint->start);
+                  (!has_guard && lowest_written == paint->start);
 }

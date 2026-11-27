@@ -41,19 +41,22 @@ namespace {
 struct CapturedRequest {
   bool seen = false;
   bool halted = false;
-  uint64_t host_cycles = 0;
+  bool has_request = false;
+  uint64_t cycles = 0;
   coralnpu_dispatch_request_t request{};
 };
 
-// Captures coralnpu_dispatch_request_t and host cycle count in
-// hooks->after_run.
+// Captures the backend's post-run mailbox snapshot and cycle delta in
+// hooks->after_run without issuing an extra read_mem.
 void CaptureAfterRun(void* self, const iree_hal_coralnpu_run_t* run) {
   auto* capture = static_cast<CapturedRequest*>(self);
   capture->seen = true;
   capture->halted = run->halted;
-  capture->host_cycles = run->core.cycle_count(run->core.self);
-  run->core.read_mem(run->core.self, run->dispatch_request_addr,
-                     &capture->request, sizeof(capture->request));
+  capture->cycles = run->cycles;
+  if (run->dispatch_request != nullptr) {
+    capture->has_request = true;
+    capture->request = *run->dispatch_request;
+  }
 }
 
 // Runs export 0 of |image| on |sim| with |binding_count| bindings (1 valid
@@ -102,13 +105,16 @@ bool TestCompletedDispatchReportsTotalCycles(
   const uint32_t expected_mask = CORALNPU_DISPATCH_VALID_KERNEL_CYCLES |
                                  CORALNPU_DISPATCH_VALID_KERNEL_INSTRET |
                                  CORALNPU_DISPATCH_VALID_TOTAL_CYCLES;
-  if (!capture.seen || !capture.halted ||
+  if (!capture.seen || !capture.halted || !capture.has_request ||
+      capture.cycles == 0 ||
       capture.request.status != CORALNPU_DISPATCH_STATUS_COMPLETE ||
       capture.request.valid_mask != expected_mask) {
     std::fprintf(stderr,
                  "FAIL TestCompletedDispatchReportsTotalCycles: seen=%d "
-                 "halted=%d status=%u valid_mask=0x%" PRIx32 "\n",
-                 capture.seen, capture.halted, capture.request.status,
+                 "halted=%d has_request=%d cycles=%" PRIu64
+                 " status=%u valid_mask=0x%" PRIx32 "\n",
+                 capture.seen, capture.halted, capture.has_request,
+                 capture.cycles, capture.request.status,
                  capture.request.valid_mask);
     return false;
   }
@@ -123,14 +129,13 @@ bool TestCompletedDispatchReportsTotalCycles(
       (static_cast<uint64_t>(capture.request.total_cycles_hi) << 32) |
       capture.request.total_cycles_lo;
 
-  if (kernel_cycles == 0 || kernel_instret == 0 || capture.host_cycles == 0 ||
-      total_cycles <= kernel_cycles || total_cycles > capture.host_cycles) {
+  if (kernel_cycles == 0 || kernel_instret == 0 ||
+      total_cycles <= kernel_cycles || total_cycles > capture.cycles) {
     std::fprintf(stderr,
                  "FAIL TestCompletedDispatchReportsTotalCycles: "
                  "total_cycles=%" PRIu64 " kernel_cycles=%" PRIu64
-                 " host_cycles=%" PRIu64 " kernel_instret=%" PRIu64 "\n",
-                 total_cycles, kernel_cycles, capture.host_cycles,
-                 kernel_instret);
+                 " cycles=%" PRIu64 " kernel_instret=%" PRIu64 "\n",
+                 total_cycles, kernel_cycles, capture.cycles, kernel_instret);
     return false;
   }
   return true;
@@ -147,18 +152,20 @@ bool TestFailedDispatchClearsValidMask(coralnpu_simulator_t* sim,
   iree_status_ignore(status);
 
   if (code != IREE_STATUS_INTERNAL || !capture.seen || !capture.halted ||
+      !capture.has_request ||
       capture.request.status != CORALNPU_DISPATCH_STATUS_ERROR ||
       capture.request.return_code != 1 || capture.request.valid_mask != 0 ||
       capture.request.total_cycles_lo != 0 ||
       capture.request.total_cycles_hi != 0) {
     std::fprintf(stderr,
                  "FAIL TestFailedDispatchClearsValidMask: code=%d seen=%d "
-                 "halted=%d status=%u return_code=%" PRId32
+                 "halted=%d has_request=%d status=%u return_code=%" PRId32
                  " valid_mask=0x%" PRIx32 " total_cycles_lo=%" PRIu32
                  " total_cycles_hi=%" PRIu32 "\n",
                  static_cast<int>(code), capture.seen, capture.halted,
-                 capture.request.status, capture.request.return_code,
-                 capture.request.valid_mask, capture.request.total_cycles_lo,
+                 capture.has_request, capture.request.status,
+                 capture.request.return_code, capture.request.valid_mask,
+                 capture.request.total_cycles_lo,
                  capture.request.total_cycles_hi);
     return false;
   }

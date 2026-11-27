@@ -137,7 +137,7 @@ void iree_hal_coralnpu_stats_collector_initialize(
 // Records the memory footprint of the firmware and the dispatch data of |run|,
 // paints the stack if requested, and registers opt-in trace and memory-access
 // callbacks; the before_run hook of the iree_hal_coralnpu_stats_collector_t
-// |self|. Reads the cycle counter last, so that only the run is counted.
+// |self|.
 static void iree_hal_coralnpu_stats_collector_before_run(
     void* self, const iree_hal_coralnpu_run_t* run) {
   iree_hal_coralnpu_stats_collector_t* collector =
@@ -160,8 +160,8 @@ static void iree_hal_coralnpu_stats_collector_before_run(
   collector->ddr_start = run->ddr_start;
   collector->ddr_size = run->ddr_size;
 
-  // Register opt-in telemetry callbacks before reading cycle_count so RTL
-  // cycle ordering stays preserved and non-tracing backends silently omit both.
+  // Register opt-in telemetry callbacks; non-tracing backends return false and
+  // silently omit both fields.
   if (iree_all_bits_set(collector->collect_fields,
                         IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_INST_MIX) &&
       run->core.set_trace_callback &&
@@ -177,70 +177,64 @@ static void iree_hal_coralnpu_stats_collector_before_run(
           collector)) {
     stats->valid_fields |= IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_MEM_TRAFFIC;
   }
-
-  collector->cycle_start = run->core.cycle_count(run->core.self);
 }
 
-// Records the counters that the firmware reported in the dispatch request of
-// |run|, which it reads back from the core.
-static void iree_hal_coralnpu_stats_collector_read_request(
+// Records the counters that the firmware reported in the post-run dispatch
+// request snapshot |request|.
+static void iree_hal_coralnpu_stats_collector_record_request(
     iree_hal_coralnpu_stats_collector_t* collector,
-    const iree_hal_coralnpu_run_t* run) {
-  coralnpu_dispatch_request_t request;
-  run->core.read_mem(run->core.self, run->dispatch_request_addr, &request,
-                     sizeof(request));
+    const coralnpu_dispatch_request_t* request) {
   // A corrupted request reports nothing; the run fails on it.
-  if (request.magic != CORALNPU_DISPATCH_MAGIC ||
-      request.version != CORALNPU_DISPATCH_VERSION) {
+  if (request->magic != CORALNPU_DISPATCH_MAGIC ||
+      request->version != CORALNPU_DISPATCH_VERSION) {
     return;
   }
   iree_hal_coralnpu_dispatch_stats_t* stats = &collector->stats;
-  if (iree_all_bits_set(request.valid_mask,
+  if (iree_all_bits_set(request->valid_mask,
                         CORALNPU_DISPATCH_VALID_KERNEL_CYCLES)) {
     stats->cycles_kernel =
-        ((uint64_t)request.kernel_cycles_hi << 32) | request.kernel_cycles_lo;
+        ((uint64_t)request->kernel_cycles_hi << 32) | request->kernel_cycles_lo;
     stats->valid_fields |= IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_CYCLES_KERNEL;
   }
-  if (iree_all_bits_set(request.valid_mask,
+  if (iree_all_bits_set(request->valid_mask,
                         CORALNPU_DISPATCH_VALID_KERNEL_INSTRET)) {
-    stats->instret_kernel =
-        ((uint64_t)request.kernel_instret_hi << 32) | request.kernel_instret_lo;
+    stats->instret_kernel = ((uint64_t)request->kernel_instret_hi << 32) |
+                            request->kernel_instret_lo;
     stats->valid_fields |=
         IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_INSTRET_KERNEL;
   }
-  // Prefer the host cycle_count delta (set in after_run) so backends that do
-  // not reset mcycle across dispatches (such as MPACT) keep per-dispatch
-  // counts; fall back to firmware total_cycles when the host reports no cycle
-  // delta (FPGA).
+  // Prefer the backend-sampled host cycle delta (set in after_run) so backends
+  // that do not reset mcycle across dispatches (such as MPACT) keep
+  // per-dispatch counts; fall back to firmware total_cycles when the host
+  // reports no cycle delta (FPGA).
   if (!iree_all_bits_set(stats->valid_fields,
                          IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_CYCLES_TOTAL) &&
-      iree_all_bits_set(request.valid_mask,
+      iree_all_bits_set(request->valid_mask,
                         CORALNPU_DISPATCH_VALID_TOTAL_CYCLES)) {
     stats->cycles_total =
-        ((uint64_t)request.total_cycles_hi << 32) | request.total_cycles_lo;
+        ((uint64_t)request->total_cycles_hi << 32) | request->total_cycles_lo;
     stats->valid_fields |= IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_CYCLES_TOTAL;
   }
 }
 
-// Records the cycles of the run of |run|, the counters of the firmware and the
-// peak stack use; the after_run hook of the
-// iree_hal_coralnpu_stats_collector_t |self|.
+// Records the backend-sampled cycles of |run|, the firmware counters from the
+// single post-run mailbox snapshot, and the peak stack use; the after_run hook
+// of the iree_hal_coralnpu_stats_collector_t |self|.
 static void iree_hal_coralnpu_stats_collector_after_run(
     void* self, const iree_hal_coralnpu_run_t* run) {
   iree_hal_coralnpu_stats_collector_t* collector =
       (iree_hal_coralnpu_stats_collector_t*)self;
   iree_hal_coralnpu_dispatch_stats_t* stats = &collector->stats;
-  // Read the cycle counter before the memory: reads may advance it.
-  const uint64_t cycle_end = run->core.cycle_count(run->core.self);
-  // Backends without a cycle counter always report 0.
-  if (cycle_end > collector->cycle_start) {
-    stats->cycles_total = cycle_end - collector->cycle_start;
+  // Backends without a host cycle counter report 0.
+  if (run->cycles > 0) {
+    stats->cycles_total = run->cycles;
     stats->valid_fields |= IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_CYCLES_TOTAL;
   }
   // The firmware reports its counters only when it completes, and the core
   // then halts.
-  if (run->halted) {
-    iree_hal_coralnpu_stats_collector_read_request(collector, run);
+  if (run->halted && run->dispatch_request != NULL) {
+    iree_hal_coralnpu_stats_collector_record_request(collector,
+                                                     run->dispatch_request);
   }
   // Also when the dispatch failed, e.g. on a stack overflow.
   if (collector->stack_painted) {

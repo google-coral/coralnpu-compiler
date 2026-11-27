@@ -35,8 +35,6 @@ extern "C" {
 typedef struct iree_hal_coralnpu_stats_collector_t {
   // The statistics collected so far.
   iree_hal_coralnpu_dispatch_stats_t stats;
-  // The cycle counter of the core when the run started.
-  uint64_t cycle_start;
   // Opt-in IREE_HAL_CORALNPU_DISPATCH_STATS_FIELD_* bits requested for this
   // dispatch (FIELD_STACK_PEAK, FIELD_INST_MIX, FIELD_MEM_TRAFFIC).
   uint32_t collect_fields;

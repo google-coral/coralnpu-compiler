@@ -13,6 +13,14 @@
 # limitations under the License.
 
 load("@rules_python//python:defs.bzl", "py_test")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//metrics/tools:defs.bzl", "coralnpu_fpga_lab_tar")
+load(
+    ":fpga_lab_tar_analysis_test.bzl",
+    "fake_coralnpu_workload",
+    "fpga_lab_tar_analysis_test_suite",
+    "mock_fpga_runner",
+)
 
 package(
     default_visibility = ["//visibility:public"],
@@ -47,6 +55,55 @@ py_test(
         "//metrics/tools:baseline_lib",
         "//metrics/tools:report_lib",
     ],
+)
+
+# Apache-2.0 mock runner and synthetic workloads for CI lab-tarball verification
+# (never links LGPL-2.1 @libftdi1 / @libusb or //tools:iree-run-module-static).
+mock_fpga_runner(
+    name = "mock_fpga_runner",
+    tags = ["manual"],
+)
+
+fake_coralnpu_workload(
+    name = "mock_alpha_workload",
+    inputs = ["4x8xf32=1"],
+    tags = ["manual"],
+    workload_name = "alpha",
+)
+
+fake_coralnpu_workload(
+    name = "mock_beta_workload",
+    function = "infer",
+    inputs = ["2x2xi8=3"],
+    run_module_flags = [
+        "--device=coralnpu",
+        "--flag-extra=1",
+    ],
+    tags = ["manual"],
+    workload_name = "beta",
+)
+
+coralnpu_fpga_lab_tar(
+    name = "mock_fpga_lab_tar",
+    run_module = ":mock_fpga_runner",
+    workloads = [
+        ":mock_alpha_workload",
+        ":mock_beta_workload",
+    ],
+)
+
+sh_test(
+    name = "fpga_lab_tar_test",
+    srcs = ["fpga_lab_tar_test.sh"],
+    args = ["$(rootpath :mock_fpga_lab_tar)"],
+    data = [":mock_fpga_lab_tar"],
+    tags = ["ci"],
+)
+
+fpga_lab_tar_analysis_test_suite(
+    name = "fpga_lab_tar_analysis_tests",
+    mock_runner = ":mock_fpga_runner",
+    valid_stage_target = ":mock_fpga_lab_tar_stage",
 )
 
 test_suite(

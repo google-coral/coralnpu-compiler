@@ -35,8 +35,8 @@ per dispatch and for the whole workload:
   its Zvt grid (bundle).
 - **Static work & hardware lower bounds:** compiler IR MAC/vector op counts and
   logical boundary I/O bytes (bundle), joined offline by `roofline.py` into
-  ideal compute and memory cycle lower bounds, achieved `MAC/cyc`, `CPI`, and
-  kernel slowdown (`comp` and `comp+mem`).
+  ideal compute and memory cycle lower bounds, achieved `MAC/cyc` and logical
+  I/O `B/cyc`, `CPI`, and kernel slowdown (`comp` and `comp+mem`).
 - **Zvt rates & kernel cycle share:** static and MAC-weighted Zvt lowering rates
   plus the share of kernel cycles spent in Zvt-lowered dispatches.
 - **Instruction mix & memory traffic:** with
@@ -75,8 +75,38 @@ starts with a summary of the workload:
 ```markdown
 - Static Zvt rate: 2 of 2 Zvt candidates lowered to Zvt (100.0%, 100.0% of candidate MACs)
 - Static work: 40960 MACs, 2048 other ops, 19584 B I/O (4.29 ops/B); lower bound: 896 comp, 1224 mem cycles
-- mpact: 2 dispatch runs, 0 failed, 2169 cycles (1589 kernel, 26.7% launch), CPI 1.01, 25.78 MAC/cyc, 100.0% Zvt MACs, 100.0% Zvt kernel cycles; slowdown 1.77x comp, 0.75x comp+mem
+- mpact: 2 dispatch runs, 0 failed, 2175 cycles (1589 kernel, 26.9% launch), CPI 1.01, 25.78 MAC/cyc, 12.32 B/cyc, 100.0% Zvt MACs, 100.0% Zvt kernel cycles; slowdown 1.77x comp, 0.75x comp+mem
 ```
+
+## FPGA lab tarballs
+
+For remote Nexus FPGA lab hosts without Bazel or Python dependencies,
+`coralnpu_fpga_lab_tar` (`metrics/tools/defs.bzl`) packages one or more
+`<name>_workload` targets (`CoralNPUWorkloadInfo`, emitted by
+`coralnpu_workload_report`) into a self-contained `.tar.gz` sharing one static
+`bin/iree-run-module`, a pure-Bash `run.sh`, and paired `.vmfb` /
+`.metrics.json` files under `workloads/<name>/`. Any `coralnpu_workload_report`
+target with `"fpga"` in `simulators` also auto-emits a `manual`
+`<name>_lab_tar` target:
+
+```shell
+# Build on the workstation:
+bazel build --config=dev //metrics/tests/report:mlp_f32_fpga_lab_tar
+
+# Extract and run on the Nexus FPGA lab host:
+tar -xzf mlp_f32_fpga_lab_tar.tar.gz
+CORALNPU_FPGA_SERIAL=<serial> ./run.sh
+
+# Copy results/ back to the workstation and render the report locally:
+bazel run --config=dev //metrics/tools:report -- \
+  --compiler-metrics results/mlp_f32_fpga/mlp_f32_fpga.metrics.json \
+  --runtime-stats results/mlp_f32_fpga/stats_fpga.jsonl
+```
+
+`./run.sh` supports `--simulator=fpga|mpact`, `--collect=stack,inst,mem`,
+`--output-dir=DIR`, `--list`, and positional workload filters. All lab tarball
+targets are tagged `manual` so wildcard builds never pull LGPL-2.1
+`@libftdi1`/`@libusb` into CI or release artifacts.
 
 Keep these limits in mind:
 

@@ -29,6 +29,8 @@
 extern "C" {
 #endif  // __cplusplus
 
+struct coralnpu_dispatch_request_t;
+
 // Called before each executed instruction on tracing-capable backends with its
 // program counter and raw encoding (low 16 bits for compressed instructions).
 typedef void (*iree_hal_coralnpu_trace_callback_fn_t)(void *user_data,
@@ -47,13 +49,11 @@ typedef void (*iree_hal_coralnpu_memory_access_callback_fn_t)(void *user_data,
 typedef struct iree_hal_coralnpu_core_access_t {
   // Passed to the functions below.
   void *self;
-  // Returns the cycle counter of the core; 0 if the backend has none.
-  uint64_t (*cycle_count)(void *self);
   // Reads |size| bytes at |address| of the memory of the core into |data|.
-  // The read may advance the cycle counter (e.g. on Verilator).
+  // The read may advance the core cycle counter (e.g. on Verilator).
   void (*read_mem)(void *self, uint32_t address, void *data, size_t size);
   // Writes |size| bytes of |data| to |address| of the memory of the core.
-  // The write may advance the cycle counter (e.g. on Verilator).
+  // The write may advance the core cycle counter (e.g. on Verilator).
   void (*write_mem)(void *self, uint32_t address, const void *data,
                     size_t size);
   // Installs an instruction-trace callback on the core, or clears it when
@@ -77,9 +77,6 @@ typedef struct iree_hal_coralnpu_core_access_t {
 typedef struct iree_hal_coralnpu_run_t {
   // The core that runs the dispatch.
   iree_hal_coralnpu_core_access_t core;
-  // Address of the dispatch request of the firmware
-  // (crt/coralnpu_dispatch.h).
-  uint32_t dispatch_request_addr;
   // End of the dispatch data that the host placed in the heap of the
   // firmware, which starts at `__heap_start`.
   uint32_t heap_cursor;
@@ -90,6 +87,14 @@ typedef struct iree_hal_coralnpu_run_t {
   uint32_t ddr_size;
   // Whether the core halted; set before after_run.
   bool halted;
+  // Host-measured core cycle delta across the run, sampled by the backend
+  // strictly before any post-run memory reads; set before after_run. Zero if
+  // the backend has no host cycle counter or the counter did not advance.
+  uint64_t cycles;
+  // Post-run dispatch request read once by the backend when |halted| is true;
+  // set before after_run and valid for its duration. NULL when |halted| is
+  // false or no post-run request was read.
+  const struct coralnpu_dispatch_request_t *dispatch_request;
 } iree_hal_coralnpu_run_t;
 
 // Hooks that an execution backend calls while it runs a dispatch. Each hook
