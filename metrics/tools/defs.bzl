@@ -18,6 +18,14 @@ load("@bazel_skylib//lib:shell.bzl", "shell")
 load("@rules_pkg//pkg:providers.bzl", "PackageFilegroupInfo", "PackageFilesInfo")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 load("//build_tools/bazel:bytecode_module.bzl", "coralnpu_bytecode_module")
+load(
+    "//build_tools/bazel:simulator.bzl",
+    "canonical_simulator",
+    "canonical_simulators",
+    "simulator_compile_tags",
+    "simulator_libs",
+    "simulator_test_tags",
+)
 
 _SAFE_WORKLOAD_NAME_CHARS = (
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
@@ -34,38 +42,6 @@ CoralNPUWorkloadInfo = provider(
         "run_module_flags": "List of iree-run-module flags (including --device=coralnpu).",
     },
 )
-
-_SIMULATOR_LIBS = {
-    "verilator": "@coralnpu_hw//hw_sim:libcoralnpu_simulator_vme.so",
-    "fpga": "//runtime/sim/fpga:libcoralnpu_simulator_fpga.so",
-    "spike": "//runtime/sim/spike:libcoralnpu_simulator_spike.so",
-}
-
-def _canonical_simulator(sim):
-    """Canonicalizes simulator aliases (`"hw"` -> `"fpga"`) and rejects empty names."""
-    if not sim:
-        fail("simulator name must not be empty")
-    return "fpga" if sim == "hw" else sim
-
-def _canonical_simulators(simulators):
-    """Canonicalizes and deduplicates |simulators| in first-seen order."""
-    if not simulators:
-        fail("simulators must be a non-empty list")
-    result = []
-    for raw in simulators:
-        sim = _canonical_simulator(raw)
-        if sim not in result:
-            result.append(sim)
-    return result
-
-def _simulator_libs(simulators):
-    """Returns deduplicated simulator shared-library target labels for canonical |simulators|."""
-    libs = []
-    for sim in simulators:
-        lib = _SIMULATOR_LIBS.get(sim)
-        if lib and lib not in libs:
-            libs.append(lib)
-    return libs
 
 def _normalize_stats_collect(stats_collect, simulators):
     """Validates |stats_collect| (string or `{sim: fields}` dict) and returns CLI specs."""
@@ -89,7 +65,7 @@ def _normalize_stats_collect(stats_collect, simulators):
                 "stats_collect dict must map simulator strings to collector " +
                 "strings, got (%r: %r)" % (raw_sim, fields),
             )
-        sim = _canonical_simulator(raw_sim)
+        sim = canonical_simulator(raw_sim)
         if sim not in simulators:
             fail(
                 "stats_collect simulator %r is not in simulators %r" %
@@ -102,6 +78,7 @@ def _normalize_stats_collect(stats_collect, simulators):
         by_sim[sim] = fields
     return ["%s:%s" % (sim, by_sim[sim]) for sim in simulators if sim in by_sim]
 
+_VALID_BASELINE_SCOPES = ("dispatch", "summary")
 _UNSAFE_BASELINE_CHARS = (" ", "\t", "\n", "\r", "$", "\\", "'", '"')
 
 def _validate_baseline(baseline):
@@ -116,20 +93,38 @@ def _validate_baseline(baseline):
             baseline,
         )
 
+def _validate_baseline_scope(scope):
+    """Validates |baseline_scope| ("dispatch" or "summary")."""
+    if scope not in _VALID_BASELINE_SCOPES:
+        fail(
+            "baseline_scope must be one of %r, got %r" %
+            (_VALID_BASELINE_SCOPES, scope),
+        )
+    return scope
+
+def _normalize_baseline_tolerance(tolerance):
+    """Validates optional |baseline_tolerance| and returns a CLI string or ""."""
+    if tolerance == None or tolerance == "":
+        return ""
+    if type(tolerance) not in ("int", "float", "string"):
+        fail(
+            "baseline_tolerance must be a finite non-negative number or numeric string, got %s" %
+            type(tolerance),
+        )
+    text = tolerance.strip() if type(tolerance) == "string" else str(tolerance)
+    if not text:
+        fail("baseline_tolerance must be a finite non-negative number, got %r" % tolerance)
+    val = float(text)
+    if not (val >= 0.0) or val == float("inf"):
+        fail("baseline_tolerance must be a finite non-negative number, got %r" % tolerance)
+    return text
+
 def _manual_tags(tags):
     """Strips `ci` from |tags| and ensures `manual` is present."""
     result = [tag for tag in tags if tag != "ci"]
     if "manual" not in result:
         result.append("manual")
     return result
-
-def _strip_hw_tags(tags):
-    """Removes hardware-execution tags (`local`, `exclusive`) from |tags|."""
-    return [tag for tag in tags if tag not in ("local", "exclusive")]
-
-def _add_unique_tags(tags, extra):
-    """Returns |tags| with any missing tags from |extra| appended."""
-    return list(tags) + [tag for tag in extra if tag not in tags]
 
 def _validate_workload_name(name):
     """Validates that |name| is a safe single-segment workload name."""
@@ -463,7 +458,7 @@ def coralnpu_fpga_lab_tar(
       tags: Additional tags (`ci`, `local`, `exclusive` stripped; `manual`
         always added).
     """
-    tar_tags = _manual_tags(_strip_hw_tags(tags))
+    tar_tags = _manual_tags(simulator_compile_tags(["fpga"], tags))
     stage_name = "%s_stage" % name
     _coralnpu_fpga_lab_stage(
         name = stage_name,
@@ -575,6 +570,16 @@ def _coralnpu_metrics_gate_test_impl(ctx):
             shell.quote("--baseline=%s" % ctx.file.baseline.short_path),
         )
         extra_files.append(ctx.file.baseline)
+        if ctx.attr.baseline_scope:
+            extra_args.append(
+                shell.quote("--baseline-scope=%s" % ctx.attr.baseline_scope),
+            )
+        if ctx.attr.baseline_tolerance:
+            extra_args.append(
+                shell.quote(
+                    "--baseline-tolerance=%s" % ctx.attr.baseline_tolerance,
+                ),
+            )
     for hint in ctx.attr.update_hints:
         extra_args.append(shell.quote("--update-hint=%s" % hint))
 
@@ -598,6 +603,8 @@ _coralnpu_metrics_gate_test = rule(
     implementation = _coralnpu_metrics_gate_test_impl,
     attrs = _METRICS_GATE_COMMON_ATTRS | {
         "baseline": attr.label(allow_single_file = True),
+        "baseline_scope": attr.string(default = ""),
+        "baseline_tolerance": attr.string(default = ""),
         "update_hints": attr.string_list(),
     },
     test = True,
@@ -610,6 +617,9 @@ def _coralnpu_update_baseline_impl(ctx):
         ctx,
         extra_args = ['"--output-dir=$tmpdir"'],
     )
+    scope_arg = (
+        " " + shell.quote("--scope=%s" % ctx.attr.baseline_scope) if ctx.attr.baseline_scope != "dispatch" else ""
+    )
 
     lines = [
         "#!/usr/bin/env bash",
@@ -620,8 +630,9 @@ def _coralnpu_update_baseline_impl(ctx):
         'tmpdir="$(cd "$(mktemp -d)" && pwd)"',
         'trap \'rm -rf "$tmpdir"\' EXIT',
         " ".join(wr_cmd) + " >/dev/null",
-        '%s update "$tmpdir/report.json" --output "$BUILD_WORKSPACE_DIRECTORY"%s' % (
+        '%s update "$tmpdir/report.json"%s --output "$BUILD_WORKSPACE_DIRECTORY"%s' % (
             shell.quote(_executable_path(ctx.executable.baseline_tool)),
+            scope_arg,
             shell.quote("/" + ctx.attr.baseline_path),
         ),
     ]
@@ -647,6 +658,7 @@ _coralnpu_update_baseline = rule(
             cfg = "target",
         ),
         "baseline_path": attr.string(mandatory = True),
+        "baseline_scope": attr.string(default = "dispatch"),
     },
     executable = True,
 )
@@ -738,6 +750,8 @@ def coralnpu_metrics_gate(
         simulators = ["mpact"],
         stats_collect = "stack,inst,mem",
         baseline = None,
+        baseline_scope = "dispatch",
+        baseline_tolerance = None,
         timeout = None,
         tags = []):
     """Runs an executable workload runner under workload_report and optional baseline gate.
@@ -765,19 +779,21 @@ def coralnpu_metrics_gate(
         against |simulators| (omitted simulators default to `"stack,inst,mem"`).
       baseline: Optional package-local relative filename of a checked-in
         `coralnpu.baseline.v1` JSON file to ratchet against.
+      baseline_scope: Baseline granularity (`"dispatch"` default, or `"summary"`
+        for whole-model summary baselines).
+      baseline_tolerance: Optional fractional regression tolerance (int, float,
+        or string, e.g. `0.05` or `"0.05"` for +5%) applied to `<=` numeric
+        cost counters when |baseline| is set.
       timeout: Optional Bazel test timeout (defaults to Bazel's `"moderate"`).
-      tags: Additional tags for the test and updater targets.
+      tags: Additional Bazel tags for the test and updater targets.
     """
-    canonical_sims = _canonical_simulators(simulators)
+    canonical_sims = canonical_simulators(simulators)
     is_fpga = "fpga" in canonical_sims
     stats_collect_args = _normalize_stats_collect(stats_collect, canonical_sims)
-    sim_libs = _simulator_libs(canonical_sims)
-
-    default_tags = ["driver=coralnpu", "target=coralnpu"] + [
-        "simulator=%s" % sim
-        for sim in canonical_sims
-    ]
-    all_tags = _add_unique_tags(tags, default_tags)
+    sim_libs = simulator_libs(canonical_sims)
+    test_tags = simulator_test_tags(canonical_sims, tags)
+    scope = _validate_baseline_scope(baseline_scope)
+    tolerance_str = _normalize_baseline_tolerance(baseline_tolerance)
 
     hints = []
     if baseline != None:
@@ -789,12 +805,13 @@ def coralnpu_metrics_gate(
             "bazel run --config=dev %s:%s_update_baseline" % (pkg_label, name),
         ]
         if is_fpga:
+            scope_flag = " --scope=%s" % scope if scope != "dispatch" else ""
             hints.append(
                 "bazel run --config=dev //metrics/tools:baseline -- update " +
-                "<report.json> --output %s" % baseline_rel,
+                "<report.json>%s --output %s" % (scope_flag, baseline_rel),
             )
 
-        update_tags = _manual_tags(_strip_hw_tags(all_tags))
+        update_tags = _manual_tags(simulator_compile_tags(canonical_sims, test_tags))
         _coralnpu_update_baseline(
             name = "%s_update_baseline" % name,
             runner_tool = runner_tool,
@@ -805,12 +822,10 @@ def coralnpu_metrics_gate(
             stats_collect_args = stats_collect_args,
             runner_args = runner_args,
             baseline_path = baseline_rel,
+            baseline_scope = scope,
             tags = update_tags,
         )
 
-    test_tags = (
-        _add_unique_tags(_manual_tags(all_tags), ["local", "exclusive"]) if is_fpga else all_tags
-    )
     _coralnpu_metrics_gate_test(
         name = name,
         runner_tool = runner_tool,
@@ -821,6 +836,8 @@ def coralnpu_metrics_gate(
         stats_collect_args = stats_collect_args,
         runner_args = runner_args,
         baseline = baseline,
+        baseline_scope = scope if baseline != None else "",
+        baseline_tolerance = tolerance_str if baseline != None else "",
         update_hints = hints,
         timeout = timeout,
         tags = test_tags,
@@ -838,6 +855,8 @@ def coralnpu_workload_report(
         highmem = False,
         stats_collect = "stack,inst,mem",
         baseline = None,
+        baseline_scope = "dispatch",
+        baseline_tolerance = None,
         timeout = "short",
         tags = []):
     """Reports the compiler metrics and the runtime stats of a workload.
@@ -869,16 +888,21 @@ def coralnpu_workload_report(
         (string or `{simulator: fields}` dict, default `"stack,inst,mem"`).
       baseline: Optional package-local relative filename of a checked-in
         `coralnpu.baseline.v1` JSON file to ratchet against.
+      baseline_scope: Baseline granularity passed to `coralnpu_metrics_gate`
+        (`"dispatch"` or `"summary"`, default `"dispatch"`).
+      baseline_tolerance: Optional non-negative fractional tolerance (int,
+        float, or string, e.g. `"0.05"`) passed to `coralnpu_metrics_gate` for
+        `<=` cost counters.
       timeout: Test timeout (default `"short"`).
       tags: Tags for the targets.
     """
-    canonical_sims = _canonical_simulators(simulators)
+    canonical_sims = canonical_simulators(simulators)
     metrics = "%s.metrics.json" % name
     is_fpga = "fpga" in canonical_sims
 
     # Keep compilation, workload metadata, lab tarballs, and updaters sandboxed
     # even when callers pass hardware tags (`local`, `exclusive`) for FPGA runs.
-    compile_tags = _strip_hw_tags(tags) if is_fpga else list(tags)
+    compile_tags = simulator_compile_tags(canonical_sims, tags)
 
     coralnpu_bytecode_module(
         name = "%s_module" % name,
@@ -918,6 +942,8 @@ def coralnpu_workload_report(
         simulators = canonical_sims,
         stats_collect = stats_collect,
         baseline = baseline,
+        baseline_scope = baseline_scope,
+        baseline_tolerance = baseline_tolerance,
         timeout = timeout,
         tags = tags,
     )

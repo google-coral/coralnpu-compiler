@@ -21,7 +21,7 @@ from metrics.tests.tools import mock_py_runner_helper
 
 
 def main():
-  """Verifies expanded $(rootpath) data and injected CORALNPU_STATS_* env."""
+  """Verifies $(rootpath) data, CORALNPU_STATS_*, and PYTHONPATH isolation."""
   parser = argparse.ArgumentParser()
   parser.add_argument("--data-file", required=True)
   parser.add_argument("--simulator", required=True)
@@ -53,6 +53,19 @@ def main():
     if key.startswith("RUNFILES_MANIFEST_"):
       print(f"leaked manifest env var: {key}", file=sys.stderr)
       return 1
+  if "PYTHONPATH" in os.environ:
+    print(
+        f"leaked PYTHONPATH into child py_binary: "
+        f"{os.environ['PYTHONPATH']!r}",
+        file=sys.stderr,
+    )
+    return 1
+  if any("workload_report" in entry for entry in sys.path):
+    print(
+        f"leaked workload_report path into child sys.path: {sys.path!r}",
+        file=sys.stderr,
+    )
+    return 1
 
   stats_file = os.environ.get("CORALNPU_STATS_FILE")
   if not stats_file:

@@ -22,7 +22,8 @@ import keras
 from examples import utils
 
 MODEL_ARCHIVE_URL = ("https://github.com/SiliconLabs/mltk/raw/"
-                     "master/mltk/models/tinyml/keyword_spotting.mltk.zip")
+                     "131ef71dc7815457159de7e0f4a5d53549078917/"
+                     "mltk/models/tinyml/keyword_spotting.mltk.zip")
 
 
 # keyword_spotting.h5 was saved with Keras 2, which serialized `'groups': 1` in

@@ -948,8 +948,9 @@ matmul_dispatch_0  mpact      0    0    640  512  81920  24576    0    0
   builder with `_coralnpu_update_baseline`, passing repeatable
   `--simulator-lib=<lib.short_path>` flags so `workload_report.py` scopes
   `LD_LIBRARY_PATH` to the child runner. The macro tags tests with
-  `driver=coralnpu`, `simulator=<sim>`, and `target=coralnpu`, scoping `manual`,
-  `local`, and `exclusive` hardware tags strictly to FPGA test targets.
+  `driver=coralnpu`, `simulator=<sim>`, and `target=coralnpu`, scoping `local`
+  and `exclusive` hardware tags strictly to FPGA test targets (while tagging
+  FPGA tests and updaters `manual` and stripping `ci`).
   `coralnpu_workload_report` (default `timeout = "short"`, canonicalizing `"hw"`
   to `"fpga"` at entry before checking `is_fpga`) is a thin wrapper forwarding
   `highmem = False` and `stats_collect`. It compiles an `.mlir` source once via
@@ -966,12 +967,14 @@ matmul_dispatch_0  mpact      0    0    640  512  81920  24576    0    0
   building `genrule.srcs`.
 - **Single-Mode Execution, Collectors & Outputs (`workload_report.py`)**: Up
   front (for fast `exit 2`), `workload_report.py` loads `--compiler-metrics` and
-  optional `--baseline`, canonicalizes `"hw"` to `"fpga"` (deduplicating
-  simulators), and validates repeatable `--stats-collect` specs. Each spec takes
-  `<fields>` (global default) or `<sim>:<fields>` (per-simulator override,
-  canonicalizing `"hw"` to `"fpga"`, default `"stack,inst,mem"`). Duplicate
-  global specs, duplicate `<sim>:` prefixes, unknown simulator prefixes, or
-  invalid collector tokens exit `2` before running any simulator.
+  optional `--baseline`, validates `--baseline-scope` (rejecting mismatched
+  baseline scopes) and `--baseline-tolerance`, canonicalizes `"hw"` to `"fpga"`
+  (deduplicating simulators), and validates repeatable `--stats-collect` specs.
+  Each spec takes `<fields>` (global default) or `<sim>:<fields>`
+  (per-simulator override, canonicalizing `"hw"` to `"fpga"`, default
+  `"stack,inst,mem"`). Duplicate global specs, duplicate `<sim>:` prefixes,
+  unknown simulator prefixes, or invalid collector tokens exit `2` before
+  running any simulator.
   Execution uses one generic `--runner` + repeatable `--runner-arg` mode
   (substituting `{simulator}` in arguments). Before each run, it removes stale
   `stats_<simulator>.jsonl` and `runner_<simulator>.log` in `--output-dir`
@@ -990,9 +993,9 @@ matmul_dispatch_0  mpact      0    0    640  512  81920  24576    0    0
   `CoralNPUWorkloadInfo`)**: `coralnpu_fpga_lab_tar(name, workloads, run_module
   = "//tools:iree-run-module-static", tags = [])` expands to a private
   analysis-phase staging rule (`_coralnpu_fpga_lab_stage`) feeding `pkg_tar`.
-  Every emitted target carries `_manual_tags(_strip_hw_tags(tags))`, so
-  wildcard builds (such as `//metrics/tests/...`) never pull LGPL-2.1
-  `@libftdi1`/`@libusb` or the static configuration transition into
+  Every emitted target is tagged `manual` (stripping `ci`, `local`, and
+  `exclusive`), so wildcard builds (such as `//metrics/tests/...`) never pull
+  LGPL-2.1 `@libftdi1`/`@libusb` or the static configuration transition into
   `//tests:ci`, `refresh_compile_commands`, or release packages.
   `_coralnpu_fpga_lab_stage` validates that `workloads` is non-empty, workload
   names are unique, and each `info.name` is a safe single-segment name
@@ -1019,22 +1022,44 @@ matmul_dispatch_0  mpact      0    0    640  512  81920  24576    0    0
   `stats_<sim>.jsonl` (avoiding `fopen("a")` duplication on reruns). It copies
   `<w>.metrics.json` into `results/<w>/` and prints the local
   `bazel run --config=dev //metrics/tools:report -- ...` command.
+- **Shared Simulator Starlark Base (`//build_tools/bazel:simulator.bzl`)**:
+  `canonical_simulator`, `canonical_simulators`, `simulator_libs`,
+  `simulator_env(simulators, base_env = {})`, `simulator_compile_tags`, and
+  `simulator_test_tags` normalize `"hw"` to `"fpga"` (with the list helpers
+  deduplicating in first-seen order). `simulator_env` prepends `LD_LIBRARY_PATH`
+  only for shared-library simulators (leaving it unset on `mpact`) and is used
+  by `tests/defs.bzl` and `tests/fpga/BUILD.bazel`, while
+  `metrics/tools/defs.bzl` and `tests/examples/defs.bzl` scope `LD_LIBRARY_PATH`
+  per run via `workload_report.py --simulator-lib`. All four callers share
+  `simulator_libs` and tag helpers (with high-memory callers setting `highmem =
+  True` on `coralnpu_bytecode_module`). Hardware execution tags (`local`,
+  `exclusive`) apply strictly to FPGA test targets; `manual` (stripping `ci`)
+  also applies to FPGA updaters and lab tarballs, keeping compilation
+  (`<name>_mlir`, `<name>_vmfb`), staging, lab tarballs, and updaters sandboxed
+  and keeping LGPL-2.1 `libcoralnpu_simulator_fpga.so` out of wildcard builds.
 - **Exit Codes & Verification**: `workload_report.py` exits `0` on pass or pure
   improvement, `1` on runner, accuracy-check, stats-parse, `find_problems`,
   regression, or structural-drift failures, and `2` on invalid `--stats-collect`
-  specs, unreadable/invalid bundles, footprint mismatches, or
-  unreadable/malformed/wrong-schema `--baseline`. Standalone `report.py` also
-  exits `2` on unreadable or inconsistent inputs. Verified by
+  specs, invalid `--baseline-tolerance`, unreadable/invalid bundles, footprint
+  mismatches, or unreadable/malformed/wrong-schema `--baseline`. Standalone
+  `report.py` also exits `2` on unreadable or inconsistent inputs. Verified by
   `//metrics/tests/tools:roofline_test`, `//metrics/tests/tools:report_test`,
   `//metrics/tests/tools:baseline_test`,
   `//metrics/tests/tools:fpga_lab_tar_test` (Apache-2.0 mock runner),
   `//metrics/tests/tools:fpga_lab_tar_analysis_tests` (Starlark analysis tests),
   `//metrics/tests/tools:metrics_gate_py_runner_test` (multi-file `py_binary`
-  runner), `//metrics/tests/tools:metrics_gate_updater_failure_test` (failing
-  runner updater guard), `//metrics/tests/tools:metrics_gate_analysis_tests`
-  (Starlark analysis and `"hw"`/`highmem` tests), `//metrics/tests/report:ci`
-  (7 combined MPACT + Verilator micro-benchmark baselines), and manual
-  `//metrics/tests/report:mlp_f32_fpga_lab_tar`.
+  runner and nested `PYTHONPATH` isolation),
+  `//metrics/tests/tools:metrics_gate_updater_failure_test` (failing runner
+  updater guard), `//metrics/tests/tools:metrics_gate_analysis_tests` (Starlark
+  analysis and `"hw"`/`highmem` tests), `//metrics/tests/tools:simulator_tests`
+  (Starlark unit tests for `//build_tools/bazel:simulator.bzl`),
+  `//metrics/tests/report:ci` (7 combined MPACT + Verilator micro-benchmark
+  baselines), manual `//metrics/tests/report:mlp_f32_fpga_lab_tar`,
+  `//tests/examples:ci` (6 MPACT AOT model baselines verifying end-to-end
+  `--runner` gating across multi-device Python runners), and
+  `//tests/examples:example_test_analysis_tests` (Starlark analysis for MPACT,
+  Verilator, `"hw"`/`stats_collect`, and `highmem` `coralnpu_example_test`
+  wiring).
 
 ### 3.3 Baseline Ratcheting, Diffing & Refresh (`metrics/tools/baseline.py`)
 
@@ -1047,17 +1072,27 @@ computing display names. A 1-line status count summary precedes the diff tables.
 
 #### Rule-Projected Baseline Schema (`coralnpu.baseline.v1`)
 
-A single declarative `METRIC_RULES` allowlist drives both projection
-(`extract_baseline`) and comparison (`compare_reports`). Checked-in baselines
-keep only deterministic, actively checked keys: `schema`, core `target` fields,
-sorted `simulators`, and `dispatches` sorted by `(executable, name)`. Each
-dispatch sorts its `runs` keys and omits empty sub-dicts. Projection drops
-derived, health-only, unratcheted telemetry, and volatile subtrees:
-`target.cpu_features`, `executables`, `summary`, `in_bundle`, `failures`,
-`stack_overflow`, `*_per_run`, `inst_mix`, non-DDR `mem_traffic` (`itcm`,
-`dtcm`, `other`), and unlisted future timings such as FPGA host-SPI latencies.
-Baselines serialize with standard `json.dumps(..., indent=2)`, cutting file
-length roughly in half compared to raw `report.json`:
+Declarative allowlists (`METRIC_RULES` for `"dispatch"` scope and
+`SUMMARY_METRIC_RULES` for `"summary"` scope) drive both projection
+(`extract_baseline`) and comparison (`compare_reports`):
+
+- **Dispatch scope (`"dispatch"`, default, `"scope"` key omitted)**: Used for
+  curated micro-benchmarks (`metrics/tests/report/`). Stores `schema`, core
+  `target` fields, sorted `simulators`, and `dispatches` sorted by
+  `(executable, name)` with exact `tile_grid`, `zvt`, and per-dispatch `runs`.
+- **Summary scope (`"summary"`, `"scope": "summary"`)**: Used for full
+  multi-dispatch AOT models (`tests/examples/`). Drops `dispatches[]`, dispatch
+  names/counts, and `tile_grid` so routine IREE fusion or renaming changes do
+  not churn baselines, storing only `target`, `simulators`, and `summary`
+  (`firmware.{itcm_used,dtcm_used}`, `work.ops.macs`, `zvt.mac_rate`, and
+  per-simulator `cycles`, `instret`, `mem_traffic.ddr`, `memory`, and
+  `zvt.mac_rate`).
+
+Both scopes drop derived, health-only, unratcheted telemetry, and volatile
+subtrees (`target.cpu_features`, `executables`, `in_bundle`, `failures`,
+`stack_overflow`, `*_per_run`, `inst_mix`, `mem_traffic.{itcm,dtcm,other}`,
+`lower_bound`, `cpi`, `macs_per_cycle`, `bytes_per_cycle`, `slowdown`) and
+serialize with standard `json.dumps(..., indent=2)`:
 
 ```json
 {
@@ -1141,47 +1176,65 @@ length roughly in half compared to raw `report.json`:
 
 #### Metric Policies, Health Gating & Forward Compatibility
 
-`compare_reports(before, after)` is pure and mode-free; callers decide exit
-codes. It partitions differences into three buckets: `regressions` (directional
-regressions and missing baselined dispatch keys), `structural`, and
-`improvements`. The `structural` bucket covers `target.*` value mismatches,
-missing `target.*` keys, symmetric `target.{vlen,itcm_kb}` presence diffs,
-simulator-set and dispatch-set diffs, exact (`==`) mismatches, and
-`runs: 0 <-> N` transitions. Boolean `>=` diffs render as state transitions
-(`false -> true` or `true -> false`). Both simulator sets and dispatch sets
-partition into `common`, `added`, and `removed`. Top-level diffs report `added`
-and `removed` entries once. Per-dispatch `runs.<sim>` comparisons run over
-common dispatches and common simulators only, collapsing one-sided absence
-symmetrically into a single `runs: 0 -> N` or `runs: N -> 0` structural diff:
+`compare_reports(before, after, tolerance=0.0)` is pure and mode-free; callers
+decide exit codes. It auto-projects `report.v1` inputs using the baseline's
+`scope` (`"dispatch"` or `"summary"`; mismatched scopes between two baselines
+raise `ValueError` / `exit 2`). Optional `tolerance` (finite non-negative
+number, e.g. `0.05` for `+5%`, evaluated with exact `Fraction` arithmetic)
+relaxes only `<=` numeric cost regressions (`dispatches[].{itcm_used,data_used}`,
+`firmware`, `cycles`, `instret`, `mem_traffic.ddr`, `memory`), leaving `>=`
+(`zvt.lowered`, `zvt.mac_rate`, `work.ops.macs`) and `==` structural checks
+strict (`0 -> 1` still fails under any tolerance).
 
-| Scope & Key Path                                                                                                                                                                                                 | Rule          | Purpose                                                                                                                                                                                                         |
-| :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------ | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `target.{triple,abi,vlen,float,zvt,itcm_kb,dtcm_kb,num_vector_registers}`                                                                                                                                        | `==` (exact)  | Prevents apples-to-oranges comparisons across target configs (`vlen` and `itcm_kb` enforce symmetric presence).                                                                                                 |
-| `simulators`                                                                                                                                                                                                     | Exact set     | Reports added or removed simulators once at top level; prevents newly added CI simulators going unguarded.                                                                                                      |
-| `dispatches[]` `(executable, name)` set                                                                                                                                                                          | Exact set     | Missing dispatch catches accidental host offload; added dispatch catches accidental un-fusion.                                                                                                                  |
-| `dispatches[].tile_grid.{op,loops,workgroup,dtcm,vector,zvt_grid}`                                                                                                                                               | `==` (exact)  | Catches unintended tile shifts, including DTCM tile changes hidden by 1-IPC MPACT.                                                                                                                              |
-| `dispatches[].zvt.candidate`                                                                                                                                                                                     | `==` (exact)  | Structural Zvt classification; avoids calling newly missed candidates (`false -> true`) a win.                                                                                                                  |
-| `dispatches[].zvt.lowered`                                                                                                                                                                                       | `>=` (higher) | Fails on dropped Zvt lowering (`true -> false`); treats `false -> true` as an improvement.                                                                                                                      |
-| `dispatches[].{itcm_used,data_used}`                                                                                                                                                                             | `<=` (lower)  | Zero-tolerance ratchet on static ELF ITCM and DTCM bytes.                                                                                                                                                       |
-| `dispatches[].runs.<sim>.runs`                                                                                                                                                                                   | `==` (exact)  | Catches skipped or extra launches (`0 -> N` and `N -> 0` on common simulators).                                                                                                                                 |
-| `dispatches[].runs.<sim>.{cycles.{total,kernel},instret.kernel}`                                                                                                                                                 | `<=` (lower)  | Simulator-agnostic zero-tolerance ratchet on exact sums (missing leaves stay omitted).                                                                                                                          |
-| `dispatches[].runs.<sim>.memory.{heap_used,stack_peak}`                                                                                                                                                          | `<=` (lower)  | Zero-tolerance ratchet on DTCM heap bytes and stack high-water mark.                                                                                                                                            |
-| `dispatches[].runs.<sim>.mem_traffic.ddr.{read_bytes,write_bytes}`                                                                                                                                               | `<=` (lower)  | Catches DDR bandwidth and broken DTCM-promotion regressions hidden by 1-IPC MPACT cycles (explicit `0` captured when present).                                                                                  |
-| `target.cpu_features`, `executables`, `summary`, `*_per_run`, health flags, `inst_mix.*`, `mem_traffic.{itcm,dtcm,other}.*`, `work.*`, `lower_bound.*`, `cpi`, `macs_per_cycle`, `bytes_per_cycle`, `slowdown.*` | Excluded      | Dropped by `METRIC_RULES` allowlist (non-monotonic mix/TCM shifts, IR work/lower-bound heuristics, and derived ratios must not churn baselines); tracked in `baseline_test.py`.                                 |
+`compare_reports` partitions differences into three buckets: `regressions`
+(directional regressions exceeding `tolerance` and missing baselined metric
+keys), `structural`, and `improvements`. The `structural` bucket covers
+`target.*` value mismatches, missing `target.*` keys, symmetric
+`target.{vlen,itcm_kb}` presence diffs, simulator-set and (in dispatch scope)
+dispatch-set diffs, exact (`==`) mismatches, and `runs: 0 <-> N` transitions.
+Summary-scope diffs report `"summary"` in the `dispatch` column and guard
+against silent host-CPU offload via `summary.work.ops.macs` (`>=`, when
+`summary.work` is complete) and fusion-invariant `zvt.mac_rate` (`>=`). Boolean
+`>=` diffs render as state transitions (`false -> true` or `true -> false`).
+Both simulator sets and dispatch sets partition into `common`, `added`, and
+`removed`. Top-level diffs report `added` and `removed` entries once.
+Per-dispatch `runs.<sim>` comparisons run over common dispatches and common
+simulators only, collapsing one-sided absence symmetrically into a single
+`runs: 0 -> N` or `runs: N -> 0` structural diff:
+
+| Scope & Key Path                                                                                                                                                                                                                                                                                                                                                                                                                            | Rule          | Purpose                                                                                                                                                                                                             |
+| :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | :------------ | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `target.{triple,abi,vlen,float,zvt,itcm_kb,dtcm_kb,num_vector_registers}`                                                                                                                                                                                                                                                                                                                                                                   | `==` (exact)  | Prevents apples-to-oranges comparisons across target configs (`vlen` and `itcm_kb` enforce symmetric presence).                                                                                                     |
+| `simulators`                                                                                                                                                                                                                                                                                                                                                                                                                                | Exact set     | Reports added or removed simulators once at top level; prevents newly added CI simulators going unguarded.                                                                                                          |
+| `dispatches[]` `(executable, name)` set *(dispatch scope)*                                                                                                                                                                                                                                                                                                                                                                                  | Exact set     | Missing dispatch catches accidental host offload; added dispatch catches accidental un-fusion.                                                                                                                      |
+| `dispatches[].tile_grid.{op,loops,workgroup,dtcm,vector,zvt_grid}` *(dispatch scope)*                                                                                                                                                                                                                                                                                                                                                       | `==` (exact)  | Catches unintended tile shifts, including DTCM tile changes hidden by 1-IPC MPACT.                                                                                                                                  |
+| `dispatches[].zvt.candidate` *(dispatch scope)*                                                                                                                                                                                                                                                                                                                                                                                             | `==` (exact)  | Structural Zvt classification; avoids calling newly missed candidates (`false -> true`) a win.                                                                                                                      |
+| `dispatches[].zvt.lowered` *(dispatch scope)*                                                                                                                                                                                                                                                                                                                                                                                               | `>=` (higher) | Fails on dropped Zvt lowering (`true -> false`); treats `false -> true` as an improvement.                                                                                                                          |
+| `dispatches[].{itcm_used,data_used}` *(dispatch scope)*                                                                                                                                                                                                                                                                                                                                                                                     | `<=` (lower)  | Ratchet on static ELF ITCM and DTCM bytes (relaxed only by optional `tolerance`).                                                                                                                                   |
+| `dispatches[].runs.<sim>.runs` *(dispatch scope)*                                                                                                                                                                                                                                                                                                                                                                                           | `==` (exact)  | Catches skipped or extra launches (`0 -> N` and `N -> 0` on common simulators).                                                                                                                                     |
+| `dispatches[].runs.<sim>.{cycles.{total,kernel},instret.kernel}` *(dispatch scope)*                                                                                                                                                                                                                                                                                                                                                         | `<=` (lower)  | Simulator-agnostic ratchet on exact sums (missing leaves stay omitted).                                                                                                                                             |
+| `dispatches[].runs.<sim>.memory.{heap_used,stack_peak}` *(dispatch scope)*                                                                                                                                                                                                                                                                                                                                                                  | `<=` (lower)  | Ratchet on DTCM heap bytes and stack high-water mark.                                                                                                                                                               |
+| `dispatches[].runs.<sim>.mem_traffic.ddr.{read_bytes,write_bytes}` *(dispatch scope)*                                                                                                                                                                                                                                                                                                                                                       | `<=` (lower)  | Catches DDR bandwidth and broken DTCM-promotion regressions hidden by 1-IPC MPACT cycles (explicit `0` captured when present).                                                                                      |
+| `summary.firmware.{itcm_used,dtcm_used}` *(summary scope)*                                                                                                                                                                                                                                                                                                                                                                                  | `<=` (lower)  | Guards peak static firmware ITCM and DTCM footprint across executables (`SUMMARY_METRIC_RULES`).                                                                                                                    |
+| `summary.work.ops.macs` *(summary scope)*                                                                                                                                                                                                                                                                                                                                                                                                   | `>=` (higher) | Strict affinity/offload guard catching CoralNPU MACs silently moved back to host CPU.                                                                                                                               |
+| `summary.zvt.mac_rate`, `summary.simulators.<sim>.zvt.mac_rate` *(summary scope)*                                                                                                                                                                                                                                                                                                                                                           | `>=` (higher) | Strict fusion-invariant static and runtime MAC-weighted Zvt lowering rate guards.                                                                                                                                   |
+| `summary.simulators.<sim>.{cycles.{total,kernel},instret.kernel,mem_traffic.ddr.{read_bytes,write_bytes},memory.{heap_used,stack_peak}}` *(summary scope)*                                                                                                                                                                                                                                                                                  | `<=` (lower)  | Workload-level cost ratchet across cycles, instructions, DDR traffic, and DTCM/stack peaks (relaxed by `tolerance`).                                                                                                |
+| `target.cpu_features`, `executables`, `summary` *(dispatch scope)*, `dispatches[]` *(summary scope)*, `dispatches[].work.*`, `summary.{firmware.executables,work.{ops.other,io.*},zvt.{candidates,lowered_candidates,rate},simulators.<sim>.{runs,failures,zvt.kernel_cycle_share}}`, `*_per_run`, health flags, `inst_mix.*`, `mem_traffic.{itcm,dtcm,other}.*`, `lower_bound.*`, `cpi`, `macs_per_cycle`, `bytes_per_cycle`, `slowdown.*` | Excluded      | Dropped by `METRIC_RULES` and `SUMMARY_METRIC_RULES` allowlists (non-monotonic mix/TCM shifts, non-MAC IR work/lower-bound heuristics, and derived ratios must not churn baselines); tracked in `baseline_test.py`. |
 
 - **Forward Compatibility**: Comparison walks only keys present in `before`,
   with two symmetric exceptions: existing v1 optional hardware keys
   (`target.vlen` and `target.itcm_kb`) and `dispatches[].runs.<sim>` on common
   dispatches and simulators. New fields in `after` (including
   `tile_grid.zvt_grid` on `zvt.lowered: false -> true`) are ignored until
-  refreshed. Missing baselined dispatch keys fail as regressions, while missing
-  `target.*` keys and added `target.vlen` or `target.itcm_kb` keys classify as
-  structural. Future metrics register in `METRIC_RULES`, and countable
-  regression metrics emit explicit `0` so baselines capture the key and ratchet
-  any later `0 -> N` increase.
+  refreshed. Missing baselined dispatch or summary keys fail as regressions,
+  while missing `target.*` keys and added `target.vlen` or `target.itcm_kb` keys
+  classify as structural. Future metrics register in `METRIC_RULES` and
+  `SUMMARY_METRIC_RULES`, and countable regression metrics emit explicit `0` so
+  baselines capture the key and ratchet any later `0 -> N` increase.
 - **Input Validation & Health Gating**: On load, `baseline.py` rejects
   unreadable files, invalid JSON, non-finite floats (`NaN`/`Infinity`), wrong
-  `schema`, malformed `baseline.v1` container shapes, and duplicate
+  `schema`, unsupported baseline `scope`, malformed `baseline.v1` container
+  shapes (including `summary` and `summary.simulators`), and duplicate
   `(executable, name)` dispatch keys up front (`exit 2`); `_project_tree`
   omits `null` leaves, and `_compare_leaf` classifies in-memory `None`,
   non-finite floats, and bool-vs-int mismatches as `structural`. For
@@ -1189,9 +1242,9 @@ symmetrically into a single `runs: 0 -> N` or `runs: N -> 0` structural diff:
   surfaces any runner-recorded `problems` in `report.json`, runs
   `report.find_problems(doc, [])`, and verifies that `simulators` and
   `dispatches` are non-empty (`exit 1` when unhealthy; warning and `exit 0` in
-  informational `diff`). `baseline_test.py` verifies that `METRIC_RULES` plus
-  its test-local exclusion list cover every leaf emitted by
-  `report.build_report` on a canonical fixture.
+  informational `diff`). `baseline_test.py` verifies that `METRIC_RULES` and
+  `SUMMARY_METRIC_RULES` plus their test-local exclusion lists cover every leaf
+  emitted by `report.build_report` on a canonical fixture.
 - **One-Way Ratchet Policy**: Pure improvements pass (`exit 0`) and print an
   `Improvements` table plus the refresh hint to `stderr`. This keeps
   optimization CLs green without cross-author baseline churn.
@@ -1200,32 +1253,38 @@ symmetrically into a single `runs: 0 -> N` or `runs: N -> 0` structural diff:
 
 - **Standalone CLI (`//metrics/tools:baseline`)**: Under `bazel run`, relative
   CLI paths resolve against `BUILD_WORKING_DIRECTORY`.
-  - `baseline.py diff <before.json> <after.json> [--check]`: Accepts
-    `coralnpu.baseline.v1` or `coralnpu.report.v1` inputs (auto-projecting
-    `report.v1`). Writes Markdown diffs to `stdout` and warnings or errors to
-    `stderr`. Informational `diff` warns on unhealthy `report.v1` inputs,
-    renders the diff, and exits `0` (`2` on unreadable files, bad JSON, or wrong
-    `schema`). With `--check`, unhealthy `report.v1` inputs on either side skip
-    comparison and exit `1`; otherwise it exits `1` on any regression or
-    structural diff.
-  - `baseline.py update <report.json> [--output <baseline.json>]`: Requires
-    `schema == "coralnpu.report.v1"` (`exit 2` otherwise) and validates report
-    health (`exit 1`). Without `--output`, prints baseline JSON to `stdout`.
-    With `--output`, skips writing when the existing file text matches the new
-    JSON. Otherwise, if an existing baseline loads cleanly it prints the metric
-    delta to `stderr`, creates missing parent directories, and writes the new
-    file directly. This lets developers refresh CI-only FPGA baselines from
+  - `baseline.py diff <before.json> <after.json> [--check]`
+    `[--tolerance <float>]`: Accepts `coralnpu.baseline.v1` or
+    `coralnpu.report.v1` inputs (auto-projecting `report.v1` to match the
+    baseline's `scope`). Writes Markdown diffs to `stdout` and warnings or
+    errors to `stderr`. Informational `diff` warns on unhealthy `report.v1`
+    inputs, renders the diff, and exits `0` (`2` on unreadable files, bad JSON,
+    wrong `schema`, scope mismatch, or invalid `--tolerance`). With `--check`,
+    unhealthy `report.v1` inputs on either side skip comparison and exit `1`;
+    otherwise it exits `1` on any regression or structural diff.
+  - `baseline.py update <report.json> [--output <baseline.json>]`
+    `[--scope {dispatch,summary}]`: Requires `schema == "coralnpu.report.v1"`
+    (`exit 2` otherwise) and validates report health (`exit 1`). Without
+    `--output`, prints baseline JSON to `stdout`. With `--output`, skips writing
+    when the existing file text matches the new JSON. Otherwise, if an existing
+    baseline loads cleanly with the same `scope` it prints the metric delta to
+    `stderr`, creates missing parent directories, and writes the new file
+    directly. This lets developers refresh CI-only FPGA baselines from
     downloaded `test.outputs/report.json` without local hardware.
 - **Bazel Macro & Target-Config Updater Suite (`defs.bzl`)**:
   - Setting `baseline = "<file>.baseline.json"` (validated as a safe
     package-local relative filename without leading `/`/`@`, `:`, `..`,
     whitespace, or shell metacharacters) on `coralnpu_metrics_gate` (or
     wrappers such as `coralnpu_workload_report`) wires
-    `--baseline=<file.short_path>` and shell-quoted repeatable `--update-hint`
-    flags into `_coralnpu_metrics_gate_test`. Every baselined target gets
-    `bazel run --config=dev //<pkg>:<name>_update_baseline`; targets including
-    `"fpga"` add a second offline `bazel run --config=dev
-    //metrics/tools:baseline -- update ...` hint.
+    `--baseline=<file.short_path>`, `--baseline-scope=<scope>` (from
+    `baseline_scope`, enforcing scope parity at test time), optional
+    `--baseline-tolerance=<val>` (from `baseline_tolerance`, validated at
+    loading time), and shell-quoted repeatable `--update-hint` flags into
+    `_coralnpu_metrics_gate_test`. Every
+    baselined target gets `bazel run --config=dev
+    //<pkg>:<name>_update_baseline`; targets including `"fpga"` add a second
+    offline `bazel run --config=dev //metrics/tools:baseline -- update ...`
+    hint (including `--scope=summary` when `baseline_scope = "summary"`).
   - It also emits a `manual` target-config (`cfg = "target"`)
     `<name>_update_baseline` Bash wrapper (with `allow_empty = False` on
     `simulators`) sharing one argv/runfiles builder with
@@ -1240,7 +1299,8 @@ symmetrically into a single `runs: 0 -> N` or `runs: N -> 0` structural diff:
     `_coralnpu_metrics_gate_test` `exec`s `workload_report` with `"$@"`. The
     updater runs `workload_report` from runfiles (discarding `stdout`) into a
     cleaned temp directory, then invokes `baseline update` from runfiles with
-    `--output "$BUILD_WORKSPACE_DIRECTORY/<pkg>/<baseline>"`.
+    optional `--scope=summary` (from `baseline_scope`) and `--output
+    "$BUILD_WORKSPACE_DIRECTORY/<pkg>/<baseline>"`.
   - `coralnpu_update_baselines_suite(name, deps, tags = [])` wraps a private
     target-config rule (`tags = ["manual"]`, rejecting empty `deps` and
     non-executable targets) without a custom provider. It merges full child
@@ -1250,7 +1310,9 @@ symmetrically into a single `runs: 0 -> N` or `runs: N -> 0` structural diff:
     directory, executes every child updater, and prints a pass/fail summary. The
     rule is backend-agnostic; default local suites omit `manual` FPGA targets
     from `deps`. Local micro-benchmark baselines refresh offline via
-    `//metrics/tests/report:update_baselines`.
+    `//metrics/tests/report:update_baselines`, while network-dependent AOT
+    example baselines (`coralnpu_example_test`, which forwards `baseline` to
+    `coralnpu_metrics_gate`) refresh via `//tests/examples:update_baselines`.
 
 ### 3.4 Why Not Alternative Report & Baseline Designs
 
@@ -1337,29 +1399,21 @@ symmetrically into a single `runs: 0 -> N` or `runs: N -> 0` structural diff:
   rebuilding compiler bundles (`metrics/compiler/RecordWorkPass.cpp`,
   `metrics/tools/roofline.py`).
 - [ ] Revisit optional MPACT telemetry cross-check ratios (DDR amplification
-  and Zvt tile-op ratios) once larger Track 5 models land
+  and Zvt tile-op ratios) on the pinned AOT example models
   (`metrics/tools/roofline.py`, `metrics/tools/report.py`).
 - [ ] Add an offline calibrated FPGA DDR4 memory-bound bandwidth override once
   FPGA lab profiling measures sustained Nexus FPGA DDR4 rates
   (`metrics/tools/roofline.py`, `metrics/tools/report.py`).
 - [ ] Add opt-in strict or staleness-threshold improvement gating (e.g.,
-  `>= 5%` speedup or `zvt.lowered: false -> true`) once pinned benchmark suites
-  land (`metrics/tools/baseline.py`, `metrics/tools/defs.bzl`).
+  `>= 5%` speedup or `zvt.lowered: false -> true`) for the pinned
+  micro-benchmark and AOT example suites (`metrics/tools/baseline.py`,
+  `metrics/tools/defs.bzl`).
 - [ ] Add positive per-simulator cycle tolerance margins for DDR4 FPGA jitter
   while keeping `instret.kernel`, `tile_grid`, `zvt`, and memory at zero
   tolerance (`metrics/tools/baseline.py`, `metrics/tools/defs.bzl`).
 - [ ] Add concurrent execution across suite updaters and optional hash-verified
-  `--from-testlogs` harvesting once larger Verilator and AOT benchmark suites
-  land (`metrics/tools/defs.bzl`, `metrics/tools/workload_report.py`).
-- [x] Add an opt-in `--stats-collect` CLI flag and `coralnpu_workload_report`
-  attribute only if large AOT models hit high MPACT tracing overhead
-  (`metrics/tools/workload_report.py`, `metrics/tools/defs.bzl`).
-- [ ] Deduplicate Bazel simulator wiring into one Starlark helper (with
-  `native_test`-only hardware tags and
-  `--iree-scheduling-optimize-bindings=false`) and wire
-  `tests/examples/defs.bzl` for Track 5 FPGA examples
-  (`tests/examples/defs.bzl`, `tests/defs.bzl`, `metrics/tools/defs.bzl`,
-  `tests/fpga/BUILD.bazel`).
+  `--from-testlogs` harvesting if micro-benchmark or AOT suite refresh latency
+  grows (`metrics/tools/defs.bzl`, `metrics/tools/workload_report.py`).
 - [ ] Honor per-backend `WaitForTermination(int timeout)` contracts by moving
   Verilator's `kMaxDispatchCycles` cycle budget out of `simulator.cpp` so FPGA
   honors millisecond timeouts (`runtime/sim/simulator.cpp`,
@@ -1381,3 +1435,7 @@ symmetrically into a single `runs: 0 -> N` or `runs: N -> 0` structural diff:
   whether `reset_pulse` can drop below 1 ms
   (`runtime/sim/simulator_elf_loader.c`, `runtime/sim/simulator_inline.c`,
   `runtime/sim/fpga/simulator.h`).
+- [ ] Split `docs/design/metrics.md` (`~1.4K` lines) into focused
+  `metrics_runtime.md`, `metrics_compiler.md`, and `metrics_tools.md` docs and
+  trim verbose sample report/JSON blocks in a standalone `[docs]` CL
+  (`docs/design/metrics.md`, `docs/design/INDEX.md`).

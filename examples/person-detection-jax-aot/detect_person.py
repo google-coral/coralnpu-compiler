@@ -22,7 +22,8 @@ from PIL import Image
 from examples import utils
 
 SAMPLE_IMAGE_URL = (
-    "https://github.com/tensorflow/tflite-micro/raw/main/"
+    "https://github.com/tensorflow/tflite-micro/raw/"
+    "8efacb0447638d7a29bae947526d27535a4bd1e2/"
     "tensorflow/lite/micro/examples/person_detection/testdata/person.bmp")
 
 

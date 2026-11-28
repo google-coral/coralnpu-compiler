@@ -1,9 +1,10 @@
 # CoralNPU Benchmark Suites & Coverage Map
 
 This document is the living coverage map and design reference for CoralNPU's
-benchmark suites (`metrics/tests/report/`). For runtime telemetry, compiler
-metrics, report formatting, and baseline tooling (`workload_report.py`,
-`baseline.py`, `coralnpu_metrics_gate`), see [metrics.md](metrics.md).
+curated micro-benchmarks (`metrics/tests/report/`) and baselined AOT model
+examples (`tests/examples/`). For runtime telemetry, compiler metrics, report
+formatting, and baseline tooling (`workload_report.py`, `baseline.py`,
+`coralnpu_metrics_gate`), see [metrics.md](metrics.md).
 
 ---
 
@@ -30,11 +31,11 @@ both MPACT and Verilator.
   `coralnpu_workload_report` in `metrics/tests/report/BUILD.bazel` with
   `simulators = ["mpact", "verilator"]` and one `<w>.baseline.json`. Targets set
   `stats_collect = {"mpact": "stack,inst,mem", "verilator": ""}` because MPACT
-  ratchets byte-exact `stack_peak` on the identical ELF. Existing `manual`
-  `mlp_f32_fpga` (`highmem = True`, emitting `mlp_f32_fpga_lab_tar`) serves as
-  the FPGA smoke target. The six new small kernels omit FPGA targets because
-  tiny shapes do not stress Nexus DDR4 burst bandwidth or 1024 KiB DTCM
-  pressure.
+  ratchets byte-exact `stack_peak` on the identical ELF. A `manual`
+  `mlp_f32_fpga` target (`highmem = True`, emitting `mlp_f32_fpga_lab_tar`)
+  serves as the FPGA smoke target; the six Linalg micro-benchmarks omit FPGA
+  targets because tiny shapes do not stress Nexus DDR4 burst bandwidth or
+  1024 KiB DTCM pressure.
 
 ### 1.2 Codegen Coverage Map
 
@@ -105,6 +106,49 @@ both MPACT and Verilator.
 
 ---
 
+## 2. AOT Example Model Baselines (`tests/examples/`)
+
+End-to-end multi-device (`local` + `coralnpu`) models in `tests/examples/`
+provide full-graph MPACT regression coverage on top of the micro-benchmarks:
+
+- **Zero-Coupling Integration**: `coralnpu_example_test`
+  (`tests/examples/defs.bzl`) enables `metrics_name` during compilation and
+  delegates each example's unchanged Python `runner_tool` to
+  `coralnpu_metrics_gate` (preserving `requires-network` and exposing
+  `baseline`, `baseline_scope = "summary"`, `baseline_tolerance = "0.05"`, and
+  `stats_collect`, which defaults to `""` on Verilator and `"stack,inst,mem"`
+  otherwise). Each test checks `reference.npy` and writes `report.md`,
+  `report.json`, and (when baselined and changed) `diff.md` in one pass with
+  zero metrics dependencies in `examples/`.
+- **Gated CI Models (MPACT, Summary Scope + 5% Tolerance)**: All six `ci`
+  targets carry compact `~50`-line `"scope": "summary"` baselines with external
+  asset URLs pinned to commit SHAs, refreshed via `bazel run --config=dev
+  //tests/examples:update_baselines`: `anomaly_detection_test`,
+  `person_detection_test`, `resnet8_cifar10_test`, `keyword_spotting_test`,
+  `mobilenetv1_test`, and `mobilenetv1_tflite_test`. Summary baselines omit
+  dispatch names/counts and `tile_grid` so routine IREE fusion, dispatch
+  renaming, or small CRT/codegen jitter (`<= +5%`) do not churn presubmit, while
+  still catching `> 5%` whole-model cost regressions and strictly ratcheting
+  `zvt.mac_rate` (`>=`) and (when `summary.work` is complete) CoralNPU-offloaded
+  `work.ops.macs` (`>=`). `manual` models (`efficientnet`, `yolo*`, `moonshine`)
+  and Verilator AOT targets remain report-only without baselines.
+- **Extending**: Pin any external asset URLs to commit SHAs, pass
+  `baseline = "<name>.baseline.json"` to `coralnpu_example_test`, register
+  `<name>_update_baseline` in `//tests/examples:update_baselines`, and bootstrap
+  via `bazel run`.
+- **Why wrap `tests/examples/` via `workload_report.py --runner` instead of
+  moving `tests/examples/` into `metrics/tests/` or editing
+  `examples/utils.py`?** Keeping `tests/examples/` in place preserves fast,
+  offline `bazel test //metrics/tests/...` runs and keeps end-to-end example
+  coverage inside `//tests/...`. Injecting `CORALNPU_STATS_*` around unchanged
+  Python `runner_tool`s keeps user-facing `examples/` free of CI/metrics
+  dependencies and avoids duplicating report, diff, and updater logic.
+
+---
+
 ## TODOs
 
-- *(None yet)*
+- [ ] Add manual high-memory FPGA-only DDR4 benchmarks (e.g., `128x128x256`
+  `i8->i32`/`f32`) packaged in a combined `benchmarks_fpga_lab_tar` to measure
+  sustained Nexus DDR4 bandwidth without Verilator CI latency
+  (`metrics/tests/report/BUILD.bazel`).

@@ -14,23 +14,26 @@
 """Presubmit baseline extraction, comparison, and refresh for workload reports.
 
 Projects `coralnpu.report.v1` JSON documents into compact, canonically sorted
-`coralnpu.baseline.v1` snapshots driven by the declarative `METRIC_RULES`
-allowlist, compares reports or baselines with directional ratchets and
-structural parity checks, and formats space-aligned Markdown diff tables.
+`coralnpu.baseline.v1` snapshots driven by the declarative `METRIC_RULES` and
+`SUMMARY_METRIC_RULES` allowlists, compares reports or baselines with
+directional ratchets and structural parity checks, and formats space-aligned
+Markdown diff tables.
 
 Exit codes for CLI commands (`diff`, `update`):
   0  Success (informational diff, check passed or improved, baseline updated)
   1  Check failed (regression, structural drift, or unhealthy report.v1)
   2  Input/schema error (unreadable file, invalid JSON, non-finite float,
-     wrong schema, malformed baseline body, or duplicate dispatch key)
+     wrong schema, scope mismatch, malformed baseline body, duplicate dispatch
+     key, or invalid `--tolerance`)
 
 Usage:
-  baseline.py diff <before.json> <after.json> [--check]
-  baseline.py update <report.json> [--output <baseline.json>]
+  baseline.py diff <before.json> <after.json> [--check] [--tolerance <float>]
+  baseline.py update <report.json> [--output <baseline.json>] [--scope {dispatch,summary}]
 """
 
 import argparse
 import dataclasses
+from fractions import Fraction
 import json
 import math
 import os
@@ -41,7 +44,13 @@ from metrics.tools import report
 SCHEMA = "coralnpu.baseline.v1"
 _REPORT_SCHEMA = report.SCHEMA
 
-# Comparison rule polarities used in METRIC_RULES.
+# Supported baseline granularities. Existing dispatch baselines omit `scope`
+# and default to SCOPE_DISPATCH.
+SCOPE_DISPATCH = "dispatch"
+SCOPE_SUMMARY = "summary"
+VALID_SCOPES = (SCOPE_DISPATCH, SCOPE_SUMMARY)
+
+# Comparison rule polarities used in METRIC_RULES and SUMMARY_METRIC_RULES.
 EXACT = "=="
 LOWER = "<="
 HIGHER = ">="
@@ -101,6 +110,74 @@ METRIC_RULES = {
     },
 }
 
+# Coarse workload-summary allowlist for `scope == "summary"` baselines (full AOT
+# models). Omits dispatch names/counts and tile_grid to stay invariant across
+# fusion and dispatch-renaming changes while guarding whole-model cost, Zvt MAC
+# coverage, and CoralNPU-offloaded MAC work.
+SUMMARY_METRIC_RULES = {
+    "summary": {
+        "firmware": {
+            "itcm_used": LOWER,
+            "dtcm_used": LOWER,
+        },
+        "work": {
+            "ops": {
+                "macs": HIGHER,
+            },
+        },
+        "zvt": {
+            "mac_rate": HIGHER,
+        },
+    },
+    "simulator": {
+        "cycles": {
+            "total": LOWER,
+            "kernel": LOWER,
+        },
+        "instret": {
+            "kernel": LOWER,
+        },
+        "mem_traffic": {
+            "ddr": {
+                "read_bytes": LOWER,
+                "write_bytes": LOWER,
+            },
+        },
+        "memory": {
+            "heap_used": LOWER,
+            "stack_peak": LOWER,
+        },
+        "zvt": {
+            "mac_rate": HIGHER,
+        },
+    },
+}
+
+
+def validate_tolerance(tolerance):
+  """Validates a fractional regression tolerance and returns an exact Fraction.
+
+  |tolerance| must be a non-bool finite int or float >= 0.0 (e.g. `0.05` for
+  5%). Applies only to `<=` numeric cost counters; `>=` and `==` rules stay
+  strict.
+  """
+  if (isinstance(tolerance, bool) or not isinstance(tolerance, (int, float)) or
+      not math.isfinite(tolerance) or tolerance < 0.0):
+    raise ValueError(
+        f"invalid baseline tolerance {tolerance!r}: expected a finite "
+        "non-negative number")
+  return Fraction(str(tolerance))
+
+
+def validate_scope(scope, context=""):
+  """Validates that |scope| is in VALID_SCOPES."""
+  if scope not in VALID_SCOPES:
+    prefix = f"{context}: " if context else ""
+    expected = ", ".join(VALID_SCOPES)
+    raise ValueError(
+        f"{prefix}unsupported baseline scope {scope!r} (expected {expected})")
+  return scope
+
 
 @dataclasses.dataclass(frozen=True)
 class MetricDiff:
@@ -157,6 +234,22 @@ def _validate_doc(doc, context=""):
       not isinstance(doc["simulators"], list) or
       not all(isinstance(sim, str) for sim in doc["simulators"])):
     raise ValueError(f"{prefix}'simulators' must be a list of strings")
+  if "summary" in doc:
+    summary = doc["summary"]
+    if not isinstance(summary, dict):
+      raise ValueError(f"{prefix}'summary' must be a JSON object")
+    _validate_rule_containers(summary, SUMMARY_METRIC_RULES["summary"],
+                              "summary", prefix)
+    if "simulators" in summary:
+      summary_sims = summary["simulators"]
+      if not isinstance(summary_sims, dict) or not all(
+          isinstance(sim, str) and isinstance(entry, dict)
+          for sim, entry in summary_sims.items()):
+        raise ValueError(
+            f"{prefix}'summary.simulators' must map simulator names to objects")
+      for sim, entry in summary_sims.items():
+        _validate_rule_containers(entry, SUMMARY_METRIC_RULES["simulator"],
+                                  f"summary.simulators.{sim}", prefix)
   if "dispatches" not in doc:
     return
   dispatches = doc["dispatches"]
@@ -191,7 +284,7 @@ def _validate_doc(doc, context=""):
 
 
 def _parse_document(text, path, allowed_schemas):
-  """Parses JSON |text| from |path| and validates its schema and structure."""
+  """Parses JSON |text| from |path| and validates its schema, scope, and structure."""
   doc = json.loads(text, parse_constant=_reject_non_finite)
   if not isinstance(doc, dict):
     raise ValueError(f"{path}: expected a JSON object")
@@ -200,16 +293,19 @@ def _parse_document(text, path, allowed_schemas):
     expected = ", ".join(allowed_schemas)
     raise ValueError(
         f"{path}: unexpected schema {schema!r} (expected {expected})")
+  if schema == SCHEMA:
+    validate_scope(doc.get("scope", SCOPE_DISPATCH), context=path)
   _validate_doc(doc, context=path)
   return doc
 
 
 def load_document(path, allowed_schemas):
-  """Loads a JSON dict from |path| and validates its schema and structure.
+  """Loads a JSON dict from |path| and validates its schema, scope, and structure.
 
   Raises OSError if |path| cannot be read, or ValueError on invalid JSON,
   non-finite floats, non-object root, schema outside |allowed_schemas|,
-  malformed baseline structure, or duplicate dispatch keys.
+  unsupported baseline scope, malformed baseline structure, or duplicate
+  dispatch keys.
   """
   with open(path) as f:
     return _parse_document(f.read(), path, allowed_schemas)
@@ -264,12 +360,28 @@ def _project_tree(source, rule_tree):
   return projected
 
 
-def extract_baseline(report_doc):
+def _project_map(source, rule_tree):
+  """Projects a `{key: obj}` dict in sorted key order, omitting empty entries."""
+  if not isinstance(source, dict):
+    return {}
+  projected = {}
+  for key in sorted(source):
+    entry = _project_tree(source[key], rule_tree)
+    if entry:
+      projected[key] = entry
+  return projected
+
+
+def extract_baseline(report_doc, scope=SCOPE_DISPATCH):
   """Projects a `coralnpu.report.v1` dict into a canonical `coralnpu.baseline.v1` dict.
 
-  Raises ValueError if |report_doc| does not have schema `coralnpu.report.v1`,
-  has malformed container shapes, or contains duplicate dispatch keys.
+  When |scope| is `"dispatch"` (the default), omits the `"scope"` key and
+  projects per-dispatch metrics via `METRIC_RULES`. When |scope| is `"summary"`,
+  sets `"scope": "summary"` and projects workload-level totals via
+  `SUMMARY_METRIC_RULES`. Raises ValueError on an unsupported schema or scope,
+  malformed container shapes, or duplicate dispatch keys.
   """
+  validate_scope(scope)
   if not isinstance(report_doc,
                     dict) or report_doc.get("schema") != _REPORT_SCHEMA:
     got = (report_doc.get("schema")
@@ -278,10 +390,23 @@ def extract_baseline(report_doc):
   _validate_doc(report_doc)
 
   baseline_doc = {"schema": SCHEMA}
+  if scope == SCOPE_SUMMARY:
+    baseline_doc["scope"] = SCOPE_SUMMARY
   target = _project_tree(report_doc.get("target", {}), METRIC_RULES["target"])
   if target:
     baseline_doc["target"] = target
   baseline_doc["simulators"] = sorted(set(report_doc.get("simulators", [])))
+
+  if scope == SCOPE_SUMMARY:
+    raw_summary = report_doc.get("summary")
+    summary = _project_tree(raw_summary, SUMMARY_METRIC_RULES["summary"])
+    raw_sims = (raw_summary.get("simulators")
+                if isinstance(raw_summary, dict) else None)
+    sims = _project_map(raw_sims, SUMMARY_METRIC_RULES["simulator"])
+    if sims:
+      summary["simulators"] = sims
+    baseline_doc["summary"] = summary
+    return baseline_doc
 
   dispatches = []
   for dispatch in sorted(
@@ -293,11 +418,7 @@ def extract_baseline(report_doc):
         "name": dispatch["name"],
     }
     entry.update(_project_tree(dispatch, METRIC_RULES["dispatch"]))
-    runs = {}
-    for sim in sorted(dispatch.get("runs", {})):
-      projected_run = _project_tree(dispatch["runs"][sim], METRIC_RULES["run"])
-      if projected_run:
-        runs[sim] = projected_run
+    runs = _project_map(dispatch.get("runs"), METRIC_RULES["run"])
     if runs:
       entry["runs"] = runs
     dispatches.append(entry)
@@ -310,7 +431,7 @@ def format_baseline(baseline_doc):
   return json.dumps(baseline_doc, indent=2) + "\n"
 
 
-def _as_baseline(doc):
+def _as_baseline(doc, scope=SCOPE_DISPATCH):
   """Normalizes a `baseline.v1` or `report.v1` dict to `coralnpu.baseline.v1`."""
   if not isinstance(doc, dict):
     raise ValueError(f"expected a JSON object, got {type(doc).__name__}")
@@ -319,7 +440,7 @@ def _as_baseline(doc):
     _validate_doc(doc)
     return doc
   if schema == _REPORT_SCHEMA:
-    return extract_baseline(doc)
+    return extract_baseline(doc, scope=scope)
   raise ValueError(f"unsupported schema: {schema!r}")
 
 
@@ -328,9 +449,15 @@ def _is_non_finite(value):
   return isinstance(value, float) and not math.isfinite(value)
 
 
-def _compare_leaf(result, dispatch, simulator, metric, before_val, after_val,
-                  rule):
-  """Classifies one leaf metric difference according to |rule|."""
+def _compare_leaf(result,
+                  dispatch,
+                  simulator,
+                  metric,
+                  before_val,
+                  after_val,
+                  rule,
+                  tolerance=Fraction(0)):
+  """Classifies one leaf metric difference according to |rule| and |tolerance|."""
   diff = MetricDiff(dispatch, simulator, metric, before_val, after_val)
   # Treat null or non-finite values as structural so NaN never inverts
   # directional ratchets into false improvements and None never raises TypeError.
@@ -356,7 +483,16 @@ def _compare_leaf(result, dispatch, simulator, metric, before_val, after_val,
   # numeric counters and boolean ratchets such as zvt.lowered.
   is_regression = (after_val > before_val) if rule == LOWER else (after_val
                                                                   < before_val)
-  (result.regressions if is_regression else result.improvements).append(diff)
+  if is_regression:
+    # Tolerance relaxes only `<=` numeric cost counters, keeping `>=` coverage
+    # and boolean ratchets strict.
+    if (rule == LOWER and not isinstance(before_val, bool) and tolerance > 0 and
+        Fraction(str(after_val)) <= Fraction(str(before_val)) *
+        (1 + tolerance)):
+      return
+    result.regressions.append(diff)
+  else:
+    result.improvements.append(diff)
 
 
 def _compare_tree(result,
@@ -367,13 +503,14 @@ def _compare_tree(result,
                   rule_tree,
                   prefix="",
                   missing_is_structural=False,
-                  symmetric_keys=frozenset()):
+                  symmetric_keys=frozenset(),
+                  tolerance=Fraction(0)):
   """Compares keys present in |before_obj| against |after_obj| using |rule_tree|.
 
   New keys present only in |after_obj| are ignored unless listed in
   |symmetric_keys| (used for optional v1 target keys `vlen` and `itcm_kb`).
   Missing baselined keys classify as structural when |missing_is_structural|
-  is True (target metadata) and as regressions otherwise (dispatch metrics).
+  is True (target metadata) and as regressions otherwise (metric counters).
   """
   missing_bucket = (result.structural
                     if missing_is_structural else result.regressions)
@@ -396,18 +533,29 @@ def _compare_tree(result,
           rule,
           prefix=metric,
           missing_is_structural=missing_is_structural,
+          tolerance=tolerance,
       )
       continue
     if not isinstance(after_obj, dict) or key not in after_obj:
       missing_bucket.append(
           MetricDiff(dispatch, simulator, metric, before_obj[key], None))
       continue
-    _compare_leaf(result, dispatch, simulator, metric, before_obj[key],
-                  after_obj[key], rule)
+    _compare_leaf(result,
+                  dispatch,
+                  simulator,
+                  metric,
+                  before_obj[key],
+                  after_obj[key],
+                  rule,
+                  tolerance=tolerance)
 
 
-def _compare_dispatch_runs(result, display_name, before_d, after_d,
-                           common_sims):
+def _compare_dispatch_runs(result,
+                           display_name,
+                           before_d,
+                           after_d,
+                           common_sims,
+                           tolerance=Fraction(0)):
   """Compares per-simulator runs of one common dispatch across |common_sims|."""
   before_runs = before_d.get("runs", {})
   after_runs = after_d.get("runs", {})
@@ -426,18 +574,72 @@ def _compare_dispatch_runs(result, display_name, before_d, after_d,
       result.structural.append(
           MetricDiff(display_name, sim, "runs", before_run.get("runs"), 0))
       continue
-    _compare_tree(result, display_name, sim, before_run, after_run,
-                  METRIC_RULES["run"])
+    _compare_tree(result,
+                  display_name,
+                  sim,
+                  before_run,
+                  after_run,
+                  METRIC_RULES["run"],
+                  tolerance=tolerance)
 
 
-def compare_reports(before, after):
+def _compare_summary(result, before_base, after_base, common_sims, tolerance):
+  """Compares workload-level summary metrics for `scope == "summary"` baselines."""
+  before_sum = before_base.get("summary", {})
+  after_sum = after_base.get("summary", {})
+  _compare_tree(
+      result,
+      "summary",
+      "-",
+      before_sum,
+      after_sum,
+      SUMMARY_METRIC_RULES["summary"],
+      tolerance=tolerance,
+  )
+
+  before_sims = before_sum.get("simulators", {})
+  after_sims = after_sum.get("simulators", {})
+  for sim in common_sims:
+    before_sim = before_sims.get(sim)
+    if before_sim is None:
+      continue
+    after_sim = after_sims.get(sim)
+    _compare_tree(
+        result,
+        "summary",
+        sim,
+        before_sim,
+        after_sim if isinstance(after_sim, dict) else {},
+        SUMMARY_METRIC_RULES["simulator"],
+        tolerance=tolerance,
+    )
+
+
+def _baseline_scope(doc):
+  """Returns the validated scope of a `baseline.v1` dict, or None otherwise."""
+  if isinstance(doc, dict) and doc.get("schema") == SCHEMA:
+    return validate_scope(doc.get("scope", SCOPE_DISPATCH))
+  return None
+
+
+def compare_reports(before, after, tolerance=0.0):
   """Compares two `baseline.v1` or `report.v1` documents and returns a ComparisonResult.
 
   Pure and mode-free: partitions differences into `regressions`, `structural`,
-  and `improvements`. Auto-projects `report.v1` inputs via `extract_baseline`.
+  and `improvements`. Auto-projects `report.v1` inputs using the baseline's
+  `scope` (`"dispatch"` or `"summary"`). Optional |tolerance| relaxes only `<=`
+  numeric cost regressions (e.g. `0.05` allows up to +5%).
   """
-  before_base = _as_baseline(before)
-  after_base = _as_baseline(after)
+  tol = validate_tolerance(tolerance)
+  before_scope = _baseline_scope(before)
+  after_scope = _baseline_scope(after)
+  if before_scope and after_scope and before_scope != after_scope:
+    raise ValueError(
+        f"baseline scope mismatch: {before_scope!r} vs {after_scope!r}")
+  scope = before_scope or after_scope or SCOPE_DISPATCH
+
+  before_base = _as_baseline(before, scope=scope)
+  after_base = _as_baseline(after, scope=scope)
   result = ComparisonResult()
 
   _compare_tree(
@@ -461,6 +663,10 @@ def compare_reports(before, after):
     result.structural.append(
         MetricDiff("-", sim, "simulator", "absent", "present"))
   common_sims = sorted(before_sims & after_sims)
+
+  if scope == SCOPE_SUMMARY:
+    _compare_summary(result, before_base, after_base, common_sims, tol)
+    return result
 
   before_dispatches = {
       (d["executable"], d["name"]): d
@@ -489,9 +695,19 @@ def compare_reports(before, after):
     display_name = names[key]
     before_d = before_dispatches[key]
     after_d = after_dispatches[key]
-    _compare_tree(result, display_name, "-", before_d, after_d,
-                  METRIC_RULES["dispatch"])
-    _compare_dispatch_runs(result, display_name, before_d, after_d, common_sims)
+    _compare_tree(result,
+                  display_name,
+                  "-",
+                  before_d,
+                  after_d,
+                  METRIC_RULES["dispatch"],
+                  tolerance=tol)
+    _compare_dispatch_runs(result,
+                           display_name,
+                           before_d,
+                           after_d,
+                           common_sims,
+                           tolerance=tol)
 
   return result
 
@@ -568,6 +784,7 @@ def _run_diff(args):
   before_path = report.resolve_cli_path(args.before)
   after_path = report.resolve_cli_path(args.after)
   try:
+    validate_tolerance(args.tolerance)
     before_doc = load_document(before_path, (SCHEMA, _REPORT_SCHEMA))
     after_doc = load_document(after_path, (SCHEMA, _REPORT_SCHEMA))
   except (OSError, ValueError) as e:
@@ -590,7 +807,7 @@ def _run_diff(args):
     return 1
 
   try:
-    result = compare_reports(before_doc, after_doc)
+    result = compare_reports(before_doc, after_doc, tolerance=args.tolerance)
   except ValueError as e:
     print(f"error: {e}", file=sys.stderr)
     return 2
@@ -613,7 +830,7 @@ def _run_update(args):
       print(f"error: {problem}", file=sys.stderr)
     return 1
 
-  new_baseline = extract_baseline(report_doc)
+  new_baseline = extract_baseline(report_doc, scope=args.scope)
   new_text = format_baseline(new_baseline)
   if not args.output:
     sys.stdout.write(new_text)
@@ -669,12 +886,24 @@ def _parse_args(argv):
       action="store_true",
       help="Exit 1 on regressions, structural drift, or unhealthy reports.",
   )
+  diff_parser.add_argument(
+      "--tolerance",
+      type=float,
+      default=0.0,
+      help="Fractional regression tolerance on <= cost counters (e.g. 0.05).",
+  )
 
   update_parser = subparsers.add_parser(
       "update", help="Extract a baseline.v1 snapshot from a report.v1 JSON.")
   update_parser.add_argument("report", help="Source coralnpu.report.v1 JSON.")
   update_parser.add_argument(
       "--output", help="Destination baseline JSON path (default: stdout).")
+  update_parser.add_argument(
+      "--scope",
+      choices=VALID_SCOPES,
+      default=SCOPE_DISPATCH,
+      help="Baseline granularity: dispatch (default) or summary.",
+  )
   return parser.parse_args(argv)
 
 

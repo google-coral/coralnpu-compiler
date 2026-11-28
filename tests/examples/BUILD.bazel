@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+load("//metrics/tools:defs.bzl", "coralnpu_update_baselines_suite")
 load("//tests/examples:defs.bzl", "coralnpu_example_test")
+load(":example_test_analysis_test.bzl", "example_test_analysis_test_suite")
 
 package(
     default_visibility = ["//visibility:public"],
@@ -21,6 +23,7 @@ package(
 
 coralnpu_example_test(
     name = "anomaly_detection_test",
+    baseline = "anomaly_detection_test.baseline.json",
     export_tool = "//examples/anomaly-detection-jax-aot:export_anomaly_detection",
     reference = "//examples/anomaly-detection-jax-aot:reference.npy",
     runner_tool = "//examples/anomaly-detection-jax-aot:detect_anomaly",
@@ -41,6 +44,7 @@ coralnpu_example_test(
 
 coralnpu_example_test(
     name = "person_detection_test",
+    baseline = "person_detection_test.baseline.json",
     export_tool = "//examples/person-detection-jax-aot:export_person_detection",
     reference = "//examples/person-detection-jax-aot:reference.npy",
     runner_tool = "//examples/person-detection-jax-aot:detect_person",
@@ -49,6 +53,7 @@ coralnpu_example_test(
 
 coralnpu_example_test(
     name = "resnet8_cifar10_test",
+    baseline = "resnet8_cifar10_test.baseline.json",
     export_tool = "//examples/resnet8-cifar10-jax-aot:export_resnet8",
     reference = "//examples/resnet8-cifar10-jax-aot:reference.npy",
     runner_tool = "//examples/resnet8-cifar10-jax-aot:classify_cifar10",
@@ -57,6 +62,7 @@ coralnpu_example_test(
 
 coralnpu_example_test(
     name = "keyword_spotting_test",
+    baseline = "keyword_spotting_test.baseline.json",
     export_tool = "//examples/keyword-spotting-jax-aot:export_keyword_spotting",
     reference = "//examples/keyword-spotting-jax-aot:reference.npy",
     runner_tool = "//examples/keyword-spotting-jax-aot:spot_keyword",
@@ -65,15 +71,16 @@ coralnpu_example_test(
 
 coralnpu_example_test(
     name = "mobilenetv1_test",
+    baseline = "mobilenetv1_test.baseline.json",
     export_tool = "//examples/mobilenetv1-jax-aot:export_mobilenetv1",
     reference = "//examples/mobilenetv1-jax-aot:reference.npy",
     runner_tool = "//examples/mobilenetv1-jax-aot:classify_mobilenetv1",
     tags = ["ci"],
 )
 
-# Compilation takes too long for CI.
 coralnpu_example_test(
     name = "mobilenetv1_tflite_test",
+    baseline = "mobilenetv1_tflite_test.baseline.json",
     export_tool = "//examples/mobilenetv1-tflite-aot:export_mobilenetv1",
     reference = "//examples/mobilenetv1-tflite-aot:reference.npy",
     runner_tool = "//examples/mobilenetv1-tflite-aot:classify_mobilenetv1",
@@ -129,6 +136,22 @@ coralnpu_example_test(
     reference = "//examples/moonshine-jax-aot:reference.npy",
     runner_tool = "//examples/moonshine-jax-aot:transcribe_moonshine",
     tags = ["manual"],
+)
+
+coralnpu_update_baselines_suite(
+    name = "update_baselines",
+    deps = [
+        ":anomaly_detection_test_update_baseline",
+        ":keyword_spotting_test_update_baseline",
+        ":mobilenetv1_test_update_baseline",
+        ":mobilenetv1_tflite_test_update_baseline",
+        ":person_detection_test_update_baseline",
+        ":resnet8_cifar10_test_update_baseline",
+    ],
+)
+
+example_test_analysis_test_suite(
+    name = "example_test_analysis_tests",
 )
 
 test_suite(

@@ -31,8 +31,8 @@ $TEST_UNDECLARED_OUTPUTS_DIR under `bazel test`):
 
 Exits with status 0 on pass or pure improvement, 1 if a run fails, data is
 missing, or --baseline detects a regression or structural drift, and 2 if the
-bundles, footprint consistency, --stats-collect specs, or --baseline file fail
-to load/validate.
+bundles, footprint consistency, --stats-collect specs, --baseline file,
+--baseline-scope, or --baseline-tolerance fail to load/validate.
 
 Usage:
   workload_report.py --runner iree-run-module \\
@@ -42,6 +42,7 @@ Usage:
       --runner-arg=--module=model.vmfb --runner-arg=--function=main \\
       --runner-arg=--simulator={simulator} --runner-arg=--device=coralnpu \\
       [--simulator-lib lib.so] [--baseline model.baseline.json] \\
+      [--baseline-scope {dispatch,summary}] [--baseline-tolerance 0.05] \\
       [--update-hint 'bazel run --config=dev //pkg:target_update_baseline']
 """
 
@@ -230,6 +231,14 @@ def _parse_args(argv):
   parser.add_argument("--baseline",
                       help="Checked-in coralnpu.baseline.v1 JSON to check "
                       "against.")
+  parser.add_argument("--baseline-scope",
+                      help="Expected scope of --baseline (dispatch or "
+                      "summary); exits 2 on mismatch.")
+  parser.add_argument("--baseline-tolerance",
+                      type=float,
+                      default=0.0,
+                      help="Fractional regression tolerance on <= cost "
+                      "counters when checking --baseline (e.g. 0.05).")
   parser.add_argument("--update-hint",
                       action="append",
                       default=[],
@@ -256,7 +265,16 @@ def main(argv=None):
             _canonical_simulator(sim) for sim in (args.simulator or ["mpact"])))
     stats_collect_by_sim = _parse_stats_collect(args.stats_collect, simulators)
     bundles = report.load_bundles(args.compiler_metrics)
+    if args.baseline_scope is not None:
+      baseline.validate_scope(args.baseline_scope)
+    baseline.validate_tolerance(args.baseline_tolerance)
     expected = baseline.load_baseline(args.baseline) if args.baseline else None
+    if expected is not None and args.baseline_scope is not None:
+      actual_scope = expected.get("scope", baseline.SCOPE_DISPATCH)
+      if actual_scope != args.baseline_scope:
+        raise ValueError(
+            f"{args.baseline}: baseline scope {actual_scope!r} does not match "
+            f"--baseline-scope={args.baseline_scope!r}")
   except (OSError, ValueError) as e:
     print(f"error: {e}", file=sys.stderr)
     return 2
@@ -300,7 +318,9 @@ def main(argv=None):
   diff_text = None
   # Skip baseline comparison when simulator execution or report health failed.
   if expected is not None and not problems:
-    diff = baseline.compare_reports(expected, merged)
+    diff = baseline.compare_reports(expected,
+                                    merged,
+                                    tolerance=args.baseline_tolerance)
     if diff.has_changes:
       diff_text = baseline.format_diff(diff)
       with open(diff_path, "w") as f:

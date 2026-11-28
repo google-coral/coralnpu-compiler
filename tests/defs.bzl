@@ -1,7 +1,29 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Custom Bazel macros for CoralNPU compiler tests."""
 
 load("@iree_core//build_tools/bazel:native_binary.bzl", "native_test")
 load("//build_tools/bazel:bytecode_module.bzl", "coralnpu_bytecode_module")
+load(
+    "//build_tools/bazel:simulator.bzl",
+    "canonical_simulator",
+    "simulator_compile_tags",
+    "simulator_env",
+    "simulator_libs",
+    "simulator_test_tags",
+)
 load("//tools/check_gen:def.bzl", "check_gen_test_generator", "parse_instance_to_suffix")
 
 def coralnpu_check_test(
@@ -22,7 +44,7 @@ def coralnpu_check_test(
       src: Source MLIR file.
       compiler_flags: Flags passed to iree-compile.
       runner_args: Additional arguments passed to iree-check-module.
-      simulator: Target simulator backend ("mpact", "spike", "verilator", or "all").
+      simulator: Target simulator backend ("mpact", "spike", "verilator", "fpga", "hw", or "all").
       tags: Tags for the test target.
       timeout: Test timeout ("short", "moderate", etc.).
       deps: Dependencies for the bytecode module.
@@ -30,49 +52,31 @@ def coralnpu_check_test(
       **kwargs: Extra attributes forwarded to native_test.
     """
     bytecode_module_name = name + "_bytecode_module"
+    simulators = ["mpact", "spike", "verilator"] if simulator == "all" else [canonical_simulator(simulator)]
 
     coralnpu_bytecode_module(
         name = bytecode_module_name,
         src = src,
         flags = compiler_flags,
-        tags = tags,
+        tags = simulator_compile_tags(simulators, tags),
         deps = deps,
         visibility = ["//visibility:private"],
     )
 
-    simulators = ["mpact", "spike", "verilator"] if simulator == "all" else [simulator]
     for sim in simulators:
         test_name = name if len(simulators) == 1 else "%s_%s" % (name, sim)
         device_args = [] if any([a.startswith("--device=") for a in runner_args]) else ["--device=coralnpu"]
-        test_env = dict(env)
-        sim_dir = "fpga" if sim == "hw" else sim
-        if sim == "verilator":
-            ld_path = "../coralnpu_hw+/hw_sim:../coralnpu_hw/hw_sim:external/coralnpu_hw+/hw_sim:external/coralnpu_hw/hw_sim"
-            if "LD_LIBRARY_PATH" in test_env and test_env["LD_LIBRARY_PATH"]:
-                test_env["LD_LIBRARY_PATH"] = ld_path + ":" + test_env["LD_LIBRARY_PATH"]
-            else:
-                test_env["LD_LIBRARY_PATH"] = ld_path
-        elif sim in ["fpga", "hw", "spike"]:
-            ld_path = "runtime/sim/%s:../_main/runtime/sim/%s:../coralnpu-compiler/runtime/sim/%s" % (sim_dir, sim_dir, sim_dir)
-            if "LD_LIBRARY_PATH" in test_env and test_env["LD_LIBRARY_PATH"]:
-                test_env["LD_LIBRARY_PATH"] = ld_path + ":" + test_env["LD_LIBRARY_PATH"]
-            else:
-                test_env["LD_LIBRARY_PATH"] = ld_path
         native_test(
             name = test_name,
             args = [
                 "--module=$(rootpath :%s.vmfb)" % bytecode_module_name,
                 "--simulator=%s" % sim,
             ] + device_args + runner_args,
-            data = [":%s.vmfb" % bytecode_module_name] + (
-                ["@coralnpu_hw//hw_sim:libcoralnpu_simulator_vme.so"] if sim == "verilator" else (
-                    ["//runtime/sim/%s:libcoralnpu_simulator_%s.so" % (sim_dir, sim_dir)] if sim in ["fpga", "hw", "spike"] else []
-                )
-            ),
+            data = [":%s.vmfb" % bytecode_module_name] + simulator_libs([sim]),
             src = "@iree_core//tools:iree-check-module",  # Use absolute label to be safe
-            tags = tags + ["driver=coralnpu", "simulator=%s" % sim, "target=coralnpu"],
+            tags = simulator_test_tags([sim], tags),
             timeout = timeout,
-            env = test_env,
+            env = simulator_env([sim], base_env = env),
             **kwargs
         )
 
@@ -354,7 +358,7 @@ def coralnpu_check_gen_tests(
       default_gen: Default generators.
       compiler_flags: Flags for the compiler.
       runner_args: Args for the runner.
-      simulator: Target simulator backend ("mpact", "spike", "verilator", or "all").
+      simulator: Target simulator backend ("mpact", "spike", "verilator", "fpga", "hw", or "all").
       tags: Tags for the test targets.
       timeout: Timeout for the test targets.
       deps: Dependencies for the test targets.

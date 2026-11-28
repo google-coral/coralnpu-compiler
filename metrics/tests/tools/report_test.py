@@ -1163,14 +1163,105 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertFalse(os.path.exists(sentinel_path))
 
-      # Simulator failure with valid baseline exits 1, removes stale diff.md,
-      # and skips baseline diff.
+      # Invalid --baseline-tolerance exits 2 BEFORE invoking simulator.
       valid_base = baseline.extract_baseline(
           report.build_report([bundle],
                               [make_record("a", "d", cycles={"total": 100})]))
       baseline_path = os.path.join(tmp, "valid.baseline.json")
       with open(baseline_path, "w") as f:
         f.write(baseline.format_baseline(valid_base))
+      stderr = io.StringIO()
+      with contextlib.redirect_stderr(stderr):
+        code = workload_report.main([
+            f"--runner={runner_path}",
+            f"--compiler-metrics={bundles_path}",
+            f"--baseline={baseline_path}",
+            "--baseline-tolerance=-0.05",
+            f"--output-dir={tmp}",
+        ])
+      self.assertEqual(code, 2)
+      self.assertIn("invalid baseline tolerance", stderr.getvalue())
+      self.assertFalse(os.path.exists(sentinel_path))
+
+      # Summary baseline + --baseline-tolerance=0.05 passes at +5% and fails above.
+      summary_base = baseline.extract_baseline(
+          report.build_report([bundle], [
+              make_record("a",
+                          "d",
+                          cycles={
+                              "total": 1000,
+                              "kernel": 1000
+                          },
+                          instret={"kernel": 1000})
+          ]),
+          scope=baseline.SCOPE_SUMMARY,
+      )
+      summary_path = os.path.join(tmp, "summary.baseline.json")
+      with open(summary_path, "w") as f:
+        f.write(baseline.format_baseline(summary_base))
+
+      # Invalid or mismatched --baseline-scope exits 2 BEFORE invoking simulator.
+      for scope_arg, base_file, err_needle in (
+          ("bogus", baseline_path, "unsupported baseline scope"),
+          ("dispatch", summary_path, "does not match --baseline-scope"),
+          ("summary", baseline_path, "does not match --baseline-scope"),
+      ):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+          code = workload_report.main([
+              f"--runner={runner_path}",
+              f"--compiler-metrics={bundles_path}",
+              f"--baseline={base_file}",
+              f"--baseline-scope={scope_arg}",
+              f"--output-dir={tmp}",
+          ])
+        self.assertEqual(code, 2, msg=f"case ({scope_arg}, {base_file})")
+        self.assertIn(err_needle, stderr.getvalue())
+        self.assertFalse(os.path.exists(sentinel_path))
+
+      def run_with_tol(cycles_val):
+        runner = _write_fake_runner(
+            os.path.join(tmp, f"tol_{cycles_val}.sh"),
+            make_record("a",
+                        "d",
+                        cycles={
+                            "total": cycles_val,
+                            "kernel": cycles_val
+                        },
+                        instret={"kernel": 1000}),
+        )
+        with contextlib.redirect_stdout(
+            io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+          return workload_report.main([
+              f"--runner={runner}",
+              f"--compiler-metrics={bundles_path}",
+              f"--baseline={summary_path}",
+              "--baseline-scope=summary",
+              "--baseline-tolerance=0.05",
+              f"--output-dir={tmp}",
+          ])
+
+      self.assertEqual(run_with_tol(1050), 0)
+      self.assertEqual(run_with_tol(1051), 1)
+
+      # Matching --baseline-scope=dispatch passes on a dispatch baseline.
+      dispatch_ok_runner = _write_fake_runner(
+          os.path.join(tmp, "dispatch_ok.sh"),
+          make_record("a", "d", cycles={"total": 100}),
+      )
+      with contextlib.redirect_stdout(
+          io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        code = workload_report.main([
+            f"--runner={dispatch_ok_runner}",
+            f"--compiler-metrics={bundles_path}",
+            f"--baseline={baseline_path}",
+            "--baseline-scope=dispatch",
+            f"--output-dir={tmp}",
+        ])
+      self.assertEqual(code, 0)
+
+      # Simulator failure with valid baseline exits 1, removes stale diff.md,
+      # and skips baseline diff.
       stale_diff = os.path.join(tmp, "diff.md")
       with open(stale_diff, "w") as f:
         f.write("stale\n")

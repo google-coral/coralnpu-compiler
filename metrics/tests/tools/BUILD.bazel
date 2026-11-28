@@ -30,6 +30,10 @@ load(
     ":metrics_gate_test.bzl",
     "metrics_gate_analysis_test_suite",
 )
+load(
+    ":simulator_test.bzl",
+    "simulator_test_suite",
+)
 
 package(
     default_visibility = ["//visibility:public"],
@@ -208,6 +212,10 @@ metrics_gate_analysis_test_suite(
     mock_bundle = ":mock_gate_bundle",
     mock_data = ":mock_gate_data",
     mock_runner = ":mock_py_runner",
+)
+
+simulator_test_suite(
+    name = "simulator_tests",
 )
 
 test_suite(

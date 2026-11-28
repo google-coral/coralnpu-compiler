@@ -47,7 +47,7 @@ def _script_contains_test_impl(ctx):
         )
     return analysistest.end(env)
 
-_script_contains_test = analysistest.make(
+script_contains_test = analysistest.make(
     _script_contains_test_impl,
     attrs = {
         "expected_substrings": attr.string_list(),
@@ -68,9 +68,18 @@ def _hw_macro_attrs_test_impl(ctx):
     asserts.equals(env, 2, len(ctx.attr.update_hints))
     asserts.true(
         env,
-        "//metrics/tools:baseline -- update <report.json>" in ctx.attr.update_hints[1],
-        "expected offline FPGA baseline update hint",
+        "//metrics/tools:baseline -- update <report.json> --output " in ctx.attr.update_hints[1],
+        "expected offline FPGA dispatch baseline update hint",
     )
+    asserts.equals(env, 2, len(ctx.attr.summary_update_hints))
+    asserts.true(
+        env,
+        "//metrics/tools:baseline -- update <report.json> --scope=summary --output " in ctx.attr.summary_update_hints[1],
+        "expected offline FPGA summary baseline update hint",
+    )
+    asserts.equals(env, "dispatch", ctx.attr.baseline_scope)
+    asserts.equals(env, "summary", ctx.attr.summary_baseline_scope)
+    asserts.equals(env, "0.05", ctx.attr.summary_baseline_tolerance)
 
     # FPGA test target gets manual/local/exclusive and strips ci.
     for tag in ("manual", "local", "exclusive", "driver=coralnpu", "simulator=fpga", "target=coralnpu"):
@@ -103,10 +112,14 @@ def _hw_macro_attrs_test_impl(ctx):
 _hw_macro_attrs_test = unittest.make(
     _hw_macro_attrs_test_impl,
     attrs = {
+        "baseline_scope": attr.string(),
         "simulators": attr.string_list(),
         "stats_collect_args": attr.string_list(),
         "simulator_libs": attr.string_list(),
         "update_hints": attr.string_list(),
+        "summary_baseline_scope": attr.string(),
+        "summary_baseline_tolerance": attr.string(),
+        "summary_update_hints": attr.string_list(),
         "test_tags": attr.string_list(),
         "updater_tags": attr.string_list(),
         "workload_lab_tar_tags": attr.string_list(),
@@ -200,7 +213,7 @@ def metrics_gate_analysis_test_suite(
         tags = ["manual"],
     )
     dict_test = "%s_dict_stats_collect_test" % name
-    _script_contains_test(
+    script_contains_test(
         name = dict_test,
         expected_substrings = [
             "set -euo pipefail",
@@ -211,6 +224,7 @@ def metrics_gate_analysis_test_suite(
             "--stats-collect=verilator:",
             "--runner-arg=--data-file=",
             "--baseline=",
+            "--baseline-scope=dispatch",
             "unset RUNFILES_MANIFEST_FILE RUNFILES_MANIFEST_ONLY",
             "exec ",
         ],
@@ -224,7 +238,7 @@ def metrics_gate_analysis_test_suite(
     tests.append(dict_test)
 
     dict_updater_test = "%s_dict_updater_script_test" % name
-    _script_contains_test(
+    script_contains_test(
         name = dict_updater_test,
         expected_substrings = [
             "set -euo pipefail",
@@ -240,11 +254,49 @@ def metrics_gate_analysis_test_suite(
         forbidden_substrings = [
             "$(rootpath",
             "--baseline=",
+            "--baseline-scope=",
         ],
         tags = ["ci"],
         target_under_test = ":%s_update_baseline" % dict_gate,
     )
     tests.append(dict_updater_test)
+
+    # 1b. Summary scope + tolerance wiring on gate test and updater scripts.
+    summary_gate = "%s_summary_gate" % name
+    coralnpu_metrics_gate(
+        name = summary_gate,
+        baseline = mock_baseline,
+        baseline_scope = "summary",
+        baseline_tolerance = "0.05",
+        compiler_metrics = mock_bundle,
+        runner_args = ["--simulator={simulator}"],
+        runner_tool = mock_runner,
+        simulators = ["mpact"],
+        tags = ["manual"],
+    )
+    summary_gate_test = "%s_summary_gate_script_test" % name
+    script_contains_test(
+        name = summary_gate_test,
+        expected_substrings = [
+            "--baseline=",
+            "--baseline-scope=summary",
+            "--baseline-tolerance=0.05",
+        ],
+        tags = ["ci"],
+        target_under_test = ":%s" % summary_gate,
+    )
+    tests.append(summary_gate_test)
+
+    summary_updater_test = "%s_summary_updater_script_test" % name
+    script_contains_test(
+        name = summary_updater_test,
+        expected_substrings = [
+            ' update "$tmpdir/report.json" \'--scope=summary\' --output "$BUILD_WORKSPACE_DIRECTORY"',
+        ],
+        tags = ["ci"],
+        target_under_test = ":%s_update_baseline" % summary_gate,
+    )
+    tests.append(summary_updater_test)
 
     # 2. "hw" -> "fpga" canonicalization and FPGA tag scoping verified via
     #    native.existing_rule so CI tests never pull LGPL-2.1 fpga simulator
@@ -260,6 +312,18 @@ def metrics_gate_analysis_test_suite(
         stats_collect = {"hw": "stack"},
         tags = ["ci"],
     )
+    hw_summary_gate = "%s_hw_summary_gate" % name
+    coralnpu_metrics_gate(
+        name = hw_summary_gate,
+        baseline = mock_baseline,
+        baseline_scope = "summary",
+        baseline_tolerance = 0.05,
+        compiler_metrics = mock_bundle,
+        runner_args = ["--simulator={simulator}"],
+        runner_tool = mock_runner,
+        simulators = ["hw"],
+        tags = ["manual"],
+    )
     hw_workload = "%s_hw_workload_report" % name
     coralnpu_workload_report(
         name = hw_workload,
@@ -268,15 +332,20 @@ def metrics_gate_analysis_test_suite(
         tags = ["manual", "local", "exclusive"],
     )
     hw_rule = native.existing_rule(hw_gate)
+    hw_summary_rule = native.existing_rule(hw_summary_gate)
     hw_updater_rule = native.existing_rule("%s_update_baseline" % hw_gate)
     hw_workload_module_rule = native.existing_rule("%s_module" % hw_workload)
     hw_workload_lab_tar_rule = native.existing_rule("%s_lab_tar" % hw_workload)
     hw_test = "%s_hw_canonicalization_test" % name
     _hw_macro_attrs_test(
         name = hw_test,
+        baseline_scope = hw_rule["baseline_scope"],
         simulator_libs = list(hw_rule["simulator_libs"]),
         simulators = list(hw_rule["simulators"]),
         stats_collect_args = list(hw_rule["stats_collect_args"]),
+        summary_baseline_scope = hw_summary_rule["baseline_scope"],
+        summary_baseline_tolerance = hw_summary_rule["baseline_tolerance"],
+        summary_update_hints = list(hw_summary_rule["update_hints"]),
         tags = ["ci"],
         test_tags = list(hw_rule["tags"]),
         update_hints = list(hw_rule["update_hints"]),

@@ -23,7 +23,8 @@ from scipy.io import wavfile
 from examples import utils
 
 SAMPLE_WAV_URL = (
-    "https://github.com/tensorflow/tflite-micro/raw/main/"
+    "https://github.com/tensorflow/tflite-micro/raw/"
+    "8efacb0447638d7a29bae947526d27535a4bd1e2/"
     "tensorflow/lite/micro/examples/micro_speech/testdata/yes_1000ms.wav")
 
 

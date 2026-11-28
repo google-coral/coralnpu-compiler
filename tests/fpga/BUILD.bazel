@@ -19,26 +19,20 @@ load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("@rules_pkg//pkg:mappings.bzl", "pkg_attributes", "pkg_files")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 load("//build_tools/bazel:bytecode_module.bzl", "coralnpu_bytecode_module")
+load(
+    "//build_tools/bazel:simulator.bzl",
+    "simulator_env",
+    "simulator_libs",
+    "simulator_test_tags",
+)
 
 package(
     default_visibility = ["//visibility:public"],
     licenses = ["notice"],  # Apache 2.0
 )
 
-_FPGA_ENVS = {
-    "LD_LIBRARY_PATH": "runtime/sim/fpga:../_main/runtime/sim/fpga:../coralnpu-compiler/runtime/sim/fpga",
-}
-
-_FPGA_DATA = [
-    "//runtime/sim/fpga:libcoralnpu_simulator_fpga.so",
-]
-
 _FPGA_COMPILE_FLAGS = [
     "--iree-hal-target-device=coralnpu",
-    "--coralnpu-dtcm-size-kb=1024",
-    "--coralnpu-linker-script-path=$(execpath //crt:coralnpu_tcm_highmem.ld)",
-    # Bind only used ranges; the runtime copies writable bindings per dispatch.
-    "--iree-scheduling-optimize-bindings=false",
 ]
 
 _CHECK_TESTS = [
@@ -58,11 +52,9 @@ _CHECK_TESTS = [
         name = "npu_compile_tests_%s_vmfb" % test_id,
         src = "%s.mlir" % test_id,
         flags = _FPGA_COMPILE_FLAGS,
+        highmem = True,
         module_name = "%s.vmfb" % test_id,
         tags = ["ci"],
-        deps = [
-            "//crt:coralnpu_tcm_highmem.ld",
-        ],
     )
     for test_id in _CHECK_TESTS
 ]
@@ -83,16 +75,9 @@ build_test(
             "--device=coralnpu",
             "--simulator=fpga",
         ],
-        data = [":%s.vmfb" % test_id] + _FPGA_DATA,
-        env = _FPGA_ENVS,
-        tags = [
-            "driver=coralnpu",
-            "exclusive",  # Serialize tests to avoid FTDI USB contention on a single board.
-            "local",  # Disable sandbox so /dev/bus/usb FTDI devices are visible.
-            "manual",  # Require explicit invocation since physical hardware is needed.
-            "simulator=fpga",
-            "target=coralnpu",
-        ],
+        data = [":%s.vmfb" % test_id] + simulator_libs(["fpga"]),
+        env = simulator_env(["fpga"]),
+        tags = simulator_test_tags(["fpga"]),
     )
     for test_id in _CHECK_TESTS
 ]
@@ -131,11 +116,9 @@ coralnpu_bytecode_module(
     name = "mobilenet_v2_compile_test_vmfb",
     src = ":mobilenet_v2.mlir",
     flags = _FPGA_COMPILE_FLAGS,
+    highmem = True,
     module_name = "mobilenet_v2.vmfb",
     tags = ["manual"],
-    deps = [
-        "//crt:coralnpu_tcm_highmem.ld",
-    ],
 )
 
 build_test(
@@ -155,16 +138,9 @@ native_test(
         "--function=main",
         "--input=1x224x224x3xf32=0",
     ],
-    data = [":mobilenet_v2.vmfb"] + _FPGA_DATA,
-    env = _FPGA_ENVS,
-    tags = [
-        "driver=coralnpu",
-        "exclusive",  # Serialize tests to avoid FTDI USB contention on a single board.
-        "local",  # Disable sandbox so /dev/bus/usb FTDI devices are visible.
-        "manual",  # Require explicit invocation since physical hardware is needed.
-        "simulator=fpga",
-        "target=coralnpu",
-    ],
+    data = [":mobilenet_v2.vmfb"] + simulator_libs(["fpga"]),
+    env = simulator_env(["fpga"]),
+    tags = simulator_test_tags(["fpga"]),
 )
 
 # ==============================================================================

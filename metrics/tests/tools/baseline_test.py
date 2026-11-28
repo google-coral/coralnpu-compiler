@@ -174,6 +174,54 @@ def _make_mem_traffic(ddr_read=12416, ddr_write=2048):
   }
 
 
+def _make_gemm_work(m=16,
+                    n=32,
+                    k=64,
+                    read_bytes=12416,
+                    write_bytes=2048,
+                    vector_ops=None):
+  """Returns a compiler dispatch `work` dict with one FP32 GEMM atom."""
+  work = {
+      "read_bytes":
+          read_bytes,
+      "write_bytes":
+          write_bytes,
+      "gemms": [{
+          "dtype": "f32",
+          "acc_bits": 32,
+          "b": 1,
+          "m": m,
+          "n": n,
+          "k": k,
+      }],
+  }
+  if vector_ops is not None:
+    work["vector_ops"] = vector_ops
+  return work
+
+
+def _make_complete_report():
+  """Builds a report covering every leaf emitted by `report.build_report()`."""
+  dispatch_spec = _make_dispatch("matmul", candidate=True, lowered=True)
+  dispatch_spec["work"] = _make_gemm_work(vector_ops={"32": 1024})
+  return report.build_report(
+      [_make_bundle("exe", [dispatch_spec])],
+      [
+          _make_record("exe",
+                       "matmul",
+                       simulator="mpact",
+                       total=100,
+                       kernel=80,
+                       instret=70,
+                       heap=512,
+                       stack=128,
+                       overflow=False,
+                       inst_mix=_make_inst_mix(),
+                       mem_traffic=_make_mem_traffic()),
+      ],
+  )
+
+
 def _make_full_report():
   """Builds a healthy multi-executable, multi-simulator `coralnpu.report.v1`."""
   bundles = [
@@ -293,39 +341,7 @@ class BaselineTest(unittest.TestCase):
 
   def test_fixture_completeness_against_metric_rules(self):
     """Verifies METRIC_RULES + explicit exclusions cover every report.v1 leaf."""
-    # Build a canonical report covering every leaf emitted by
-    # report.build_report(), including static work and derived roofline leaves.
-    dispatch_spec = _make_dispatch("matmul", candidate=True, lowered=True)
-    dispatch_spec["work"] = {
-        "read_bytes": 12416,
-        "write_bytes": 2048,
-        "gemms": [{
-            "dtype": "f32",
-            "acc_bits": 32,
-            "b": 1,
-            "m": 16,
-            "n": 32,
-            "k": 64
-        }],
-        "vector_ops": {
-            "32": 1024
-        },
-    }
-    bundles = [_make_bundle("exe", [dispatch_spec])]
-    records = [
-        _make_record("exe",
-                     "matmul",
-                     simulator="mpact",
-                     total=100,
-                     kernel=80,
-                     instret=70,
-                     heap=512,
-                     stack=128,
-                     overflow=False,
-                     inst_mix=_make_inst_mix(),
-                     mem_traffic=_make_mem_traffic()),
-    ]
-    full_report = report.build_report(bundles, records)
+    full_report = _make_complete_report()
 
     # Top-level keys emitted by report.build_report().
     expected_top_level = {
@@ -1237,11 +1253,109 @@ class BaselineTest(unittest.TestCase):
                 },
             }]
         },
+        {
+            "summary": None
+        },
+        {
+            "summary": []
+        },
+        {
+            "summary": {
+                "firmware": "bad"
+            }
+        },
+        {
+            "summary": {
+                "work": None
+            }
+        },
+        {
+            "summary": {
+                "work": {
+                    "ops": []
+                }
+            }
+        },
+        {
+            "summary": {
+                "zvt": "bad"
+            }
+        },
+        {
+            "summary": {
+                "simulators": None
+            }
+        },
+        {
+            "summary": {
+                "simulators": []
+            }
+        },
+        {
+            "summary": {
+                "simulators": {
+                    "mpact": None
+                }
+            }
+        },
+        {
+            "summary": {
+                "simulators": {
+                    "mpact": "bad"
+                }
+            }
+        },
+        {
+            "summary": {
+                "simulators": {
+                    "mpact": {
+                        "cycles": "bad"
+                    }
+                }
+            }
+        },
+        {
+            "summary": {
+                "simulators": {
+                    "mpact": {
+                        "mem_traffic": {
+                            "ddr": None
+                        }
+                    }
+                }
+            }
+        },
+        {
+            "summary": {
+                "simulators": {
+                    "mpact": {
+                        "memory": 42
+                    }
+                }
+            }
+        },
+        {
+            "summary": {
+                "simulators": {
+                    "mpact": {
+                        "zvt": []
+                    }
+                }
+            }
+        },
     ]
+    summary_base = baseline.extract_baseline(rep, scope=baseline.SCOPE_SUMMARY)
     for body in bad_bodies:
       bad_base = {"schema": baseline.SCHEMA, **body}
       with self.assertRaises(ValueError, msg=f"baseline {body!r}"):
         baseline.compare_reports(bad_base, base)
+      bad_sum_base = {
+          "schema": baseline.SCHEMA,
+          "scope": baseline.SCOPE_SUMMARY,
+          **body,
+      }
+      with self.assertRaises(ValueError, msg=f"summary baseline {body!r}"):
+        baseline.compare_reports(bad_sum_base, summary_base)
       bad_rep = {"schema": report.SCHEMA, **body}
       with self.assertRaises(ValueError, msg=f"report {body!r}"):
         baseline.extract_baseline(bad_rep)
@@ -1324,6 +1438,342 @@ class BaselineTest(unittest.TestCase):
     )
     rendered_missing = baseline.format_diff(res_missing)
     self.assertIn("missing", rendered_missing)
+
+  def test_summary_scope_completeness_and_extraction(self):
+    """Verifies SUMMARY_METRIC_RULES + explicit exclusions cover summary leaves."""
+    full_report = _make_complete_report()
+
+    summary = dict(full_report["summary"])
+    sim_summary = summary.pop("simulators")["mpact"]
+    summary_rules = _collect_leaf_paths(
+        baseline.SUMMARY_METRIC_RULES["summary"])
+    summary_excluded = {
+        "firmware.executables",
+        "work.ops.other",
+        "work.io.read_bytes",
+        "work.io.write_bytes",
+        "lower_bound.compute_cycles",
+        "lower_bound.mem_cycles",
+        "zvt.candidates",
+        "zvt.lowered_candidates",
+        "zvt.rate",
+    }
+    self.assertEqual(
+        _collect_leaf_paths(summary),
+        summary_rules | summary_excluded,
+    )
+
+    sim_rules = _collect_leaf_paths(baseline.SUMMARY_METRIC_RULES["simulator"])
+    sim_excluded = {
+        "runs",
+        "failures",
+        "inst_mix.zvt.mac",
+        "inst_mix.zvt.move",
+        "inst_mix.zvt.config",
+        "inst_mix.rvv.compute",
+        "inst_mix.rvv.load",
+        "inst_mix.rvv.store",
+        "inst_mix.rvv.config",
+        "inst_mix.scalar.compute",
+        "inst_mix.scalar.load",
+        "inst_mix.scalar.store",
+        "inst_mix.scalar.other",
+        "mem_traffic.itcm.read_bytes",
+        "mem_traffic.itcm.write_bytes",
+        "mem_traffic.dtcm.read_bytes",
+        "mem_traffic.dtcm.write_bytes",
+        "mem_traffic.other.read_bytes",
+        "mem_traffic.other.write_bytes",
+        "memory.stack_overflow",
+        "zvt.kernel_cycle_share",
+        "cpi",
+        "macs_per_cycle",
+        "bytes_per_cycle",
+        "slowdown.compute",
+        "slowdown.compute_mem",
+    }
+    self.assertEqual(_collect_leaf_paths(sim_summary), sim_rules | sim_excluded)
+
+    extracted = baseline.extract_baseline(full_report,
+                                          scope=baseline.SCOPE_SUMMARY)
+    self.assertEqual(
+        list(extracted.keys()),
+        ["schema", "scope", "target", "simulators", "summary"],
+    )
+    self.assertEqual(extracted["scope"], "summary")
+    self.assertNotIn("dispatches", extracted)
+    self.assertEqual(extracted["summary"]["firmware"], {
+        "itcm_used": 2000,
+        "dtcm_used": 256,
+    })
+    self.assertEqual(extracted["summary"]["work"], {"ops": {"macs": 32768}})
+    self.assertEqual(extracted["summary"]["zvt"], {"mac_rate": 1.0})
+    self.assertEqual(extracted["summary"]["simulators"]["mpact"]["zvt"],
+                     {"mac_rate": 1.0})
+
+  def test_summary_scope_invariance_affinity_guard_and_scope_errors(self):
+    """Tests summary-scope dispatch invariance, affinity guard, and scope checks."""
+    d_a = _make_dispatch("d_a", candidate=True, lowered=True)
+    d_a["work"] = _make_gemm_work(m=16,
+                                  n=16,
+                                  k=32,
+                                  read_bytes=1000,
+                                  write_bytes=500)
+    d_b = _make_dispatch("d_b", candidate=True, lowered=True)
+    d_b["work"] = _make_gemm_work(m=16,
+                                  n=16,
+                                  k=32,
+                                  read_bytes=1000,
+                                  write_bytes=500)
+    before_rep = report.build_report(
+        [_make_bundle("e0", [d_a]),
+         _make_bundle("e1", [d_b])],
+        [
+            _make_record("e0",
+                         "d_a",
+                         total=600,
+                         kernel=500,
+                         instret=450,
+                         heap=4096,
+                         stack=128,
+                         mem_traffic=_make_mem_traffic(ddr_read=1000,
+                                                       ddr_write=500)),
+            _make_record("e1",
+                         "d_b",
+                         total=600,
+                         kernel=500,
+                         instret=450,
+                         heap=4096,
+                         stack=128,
+                         mem_traffic=_make_mem_traffic(ddr_read=1000,
+                                                       ddr_write=500)),
+        ],
+    )
+    summary_base = baseline.extract_baseline(before_rep,
+                                             scope=baseline.SCOPE_SUMMARY)
+
+    # Fused into one differently named dispatch with a different tile_grid and
+    # identical totals -> zero diffs under summary scope.
+    fused = _make_dispatch("fused_ab", candidate=True, lowered=True)
+    fused["tile_grid"]["vector"] = [32, 16, 1]
+    fused["work"] = _make_gemm_work(m=32,
+                                    n=16,
+                                    k=32,
+                                    read_bytes=2000,
+                                    write_bytes=1000)
+    fused_rep = report.build_report(
+        [_make_bundle("e_fused", [fused])],
+        [
+            _make_record("e_fused",
+                         "fused_ab",
+                         total=1200,
+                         kernel=1000,
+                         instret=900,
+                         heap=4096,
+                         stack=128,
+                         mem_traffic=_make_mem_traffic(ddr_read=2000,
+                                                       ddr_write=1000)),
+        ],
+    )
+    res_fused = baseline.compare_reports(summary_base, fused_rep)
+    self.assertFalse(res_fused.has_changes)
+    # Reverse-direction auto-projection (`report.v1` vs summary `baseline.v1`).
+    self.assertFalse(
+        baseline.compare_reports(fused_rep, summary_base).has_changes)
+
+    # Disappearing baselined summary.work or summary.simulators.<sim> keys fail
+    # as regressions.
+    missing_summary = copy.deepcopy(summary_base)
+    del missing_summary["summary"]["work"]
+    del missing_summary["summary"]["simulators"]["mpact"]
+    res_missing = baseline.compare_reports(summary_base, missing_summary)
+    self.assertTrue(res_missing.has_failures)
+    self.assertEqual(
+        {(d.simulator, d.metric) for d in res_missing.regressions},
+        {
+            ("-", "work.ops.macs"),
+            ("mpact", "cycles.total"),
+            ("mpact", "cycles.kernel"),
+            ("mpact", "instret.kernel"),
+            ("mpact", "mem_traffic.ddr.read_bytes"),
+            ("mpact", "mem_traffic.ddr.write_bytes"),
+            ("mpact", "memory.heap_used"),
+            ("mpact", "memory.stack_peak"),
+            ("mpact", "zvt.mac_rate"),
+        },
+    )
+
+    # Dropping one dispatch to host (halving cycles & DDR, halving work.ops.macs)
+    # trips the summary work.ops.macs >= guard even though costs improved.
+    host_offload_rep = report.build_report(
+        [_make_bundle("e0", [d_a])],
+        [
+            _make_record("e0",
+                         "d_a",
+                         total=600,
+                         kernel=500,
+                         instret=450,
+                         heap=4096,
+                         stack=128,
+                         mem_traffic=_make_mem_traffic(ddr_read=1000,
+                                                       ddr_write=500)),
+        ],
+    )
+    res_offload = baseline.compare_reports(summary_base,
+                                           host_offload_rep,
+                                           tolerance=0.05)
+    self.assertTrue(res_offload.has_failures)
+    self.assertEqual([d.metric for d in res_offload.regressions],
+                     ["work.ops.macs"])
+    self.assertIn("summary", baseline.format_diff(res_offload))
+
+    # Mismatched scopes between two baselines raise ValueError and CLI exit 2.
+    dispatch_base = baseline.extract_baseline(before_rep)
+    with self.assertRaises(ValueError):
+      baseline.compare_reports(dispatch_base, summary_base)
+
+    with tempfile.TemporaryDirectory() as tmp:
+      rep_path = os.path.join(tmp, "rep.json")
+      sum_path = os.path.join(tmp, "sum.baseline.json")
+      disp_path = os.path.join(tmp, "disp.baseline.json")
+      bad_scope_path = os.path.join(tmp, "bad_scope.baseline.json")
+      with open(rep_path, "w") as f:
+        json.dump(before_rep, f)
+      with open(disp_path, "w") as f:
+        f.write(baseline.format_baseline(dispatch_base))
+      with open(bad_scope_path, "w") as f:
+        json.dump({"schema": baseline.SCHEMA, "scope": "bogus"}, f)
+
+      # CLI update --scope=summary writes summary baseline and cleanly
+      # migrates an existing dispatch baseline without failing on scope change.
+      code, _, _ = _run_cli(
+          ["update", rep_path, "--scope=summary", "--output", sum_path])
+      self.assertEqual(code, 0)
+      self.assertEqual(baseline.load_baseline(sum_path)["scope"], "summary")
+
+      code, _, stderr = _run_cli(["diff", disp_path, sum_path, "--check"])
+      self.assertEqual(code, 2)
+      self.assertIn("scope mismatch", stderr)
+
+      code, _, stderr = _run_cli(
+          ["update", rep_path, "--scope=summary", "--output", disp_path])
+      self.assertEqual(code, 0)
+      self.assertEqual(baseline.load_baseline(disp_path)["scope"], "summary")
+
+      with self.assertRaises(ValueError):
+        baseline.load_baseline(bad_scope_path)
+
+  def test_tolerance_relaxes_lower_keeps_higher_and_exact_strict(self):
+    """Tests exact fractional tolerance on <= counters and strictness on >=/==."""
+    d_spec = _make_dispatch("m", candidate=True, lowered=True)
+    d_spec["work"] = _make_gemm_work(m=16,
+                                     n=16,
+                                     k=32,
+                                     read_bytes=1000,
+                                     write_bytes=1000)
+    base_rep = report.build_report(
+        [_make_bundle("e", [d_spec], itcm_used=2000, dtcm_used=200)],
+        [
+            _make_record("e",
+                         "m",
+                         total=1000,
+                         kernel=1000,
+                         instret=1000,
+                         heap=4000,
+                         stack=100,
+                         mem_traffic=_make_mem_traffic(ddr_read=1000,
+                                                       ddr_write=0)),
+        ],
+    )
+    base = baseline.extract_baseline(base_rep, scope=baseline.SCOPE_SUMMARY)
+
+    # Exact +5.0% boundary on <= counters passes under tolerance=0.05.
+    at_boundary = copy.deepcopy(base)
+    at_boundary["summary"]["firmware"]["itcm_used"] = 2100
+    at_boundary["summary"]["simulators"]["mpact"]["cycles"]["kernel"] = 1050
+    at_boundary["summary"]["simulators"]["mpact"]["mem_traffic"]["ddr"][
+        "read_bytes"] = 1050
+    res_ok = baseline.compare_reports(base, at_boundary, tolerance=0.05)
+    self.assertFalse(res_ok.has_changes)
+
+    # +1 above +5.0% boundary (1051) and 0 -> 1 on ddr.write_bytes fail.
+    over = copy.deepcopy(at_boundary)
+    over["summary"]["simulators"]["mpact"]["cycles"]["kernel"] = 1051
+    over["summary"]["simulators"]["mpact"]["mem_traffic"]["ddr"][
+        "write_bytes"] = 1
+    res_over = baseline.compare_reports(base, over, tolerance=0.05)
+    self.assertEqual(
+        [d.metric for d in res_over.regressions],
+        ["cycles.kernel", "mem_traffic.ddr.write_bytes"],
+    )
+
+    # >= metrics (zvt.mac_rate, work.ops.macs) stay strict even under tolerance.
+    zvt_drop = copy.deepcopy(base)
+    zvt_drop["summary"]["zvt"]["mac_rate"] = 0.99
+    zvt_drop["summary"]["simulators"]["mpact"]["zvt"]["mac_rate"] = 0.99
+    zvt_drop["summary"]["work"]["ops"]["macs"] = 8191
+    res_strict = baseline.compare_reports(base, zvt_drop, tolerance=0.05)
+    self.assertEqual(
+        [d.metric for d in res_strict.regressions],
+        ["work.ops.macs", "zvt.mac_rate", "zvt.mac_rate"],
+    )
+
+    # == structural checks stay strict under tolerance on summary scope.
+    target_drift = copy.deepcopy(base)
+    target_drift["target"]["dtcm_kb"] = 33
+    res_target = baseline.compare_reports(base, target_drift, tolerance=0.05)
+    self.assertEqual([d.metric for d in res_target.structural],
+                     ["target.dtcm_kb"])
+
+    # Dispatch-scope tolerance relaxes <= numeric counters up to +5% while
+    # keeping == (runs, tile_grid, zvt.candidate) and boolean >= (zvt.lowered)
+    # strict.
+    disp_base = baseline.extract_baseline(base_rep)
+    disp_at_boundary = copy.deepcopy(disp_base)
+    disp_at_boundary["dispatches"][0]["itcm_used"] = 2100
+    disp_at_boundary["dispatches"][0]["runs"]["mpact"]["cycles"][
+        "kernel"] = 1050
+    self.assertFalse(
+        baseline.compare_reports(disp_base, disp_at_boundary,
+                                 tolerance=0.05).has_changes)
+
+    disp_strict = copy.deepcopy(disp_at_boundary)
+    disp_strict["dispatches"][0]["zvt"]["lowered"] = False
+    disp_strict["dispatches"][0]["zvt"]["candidate"] = False
+    disp_strict["dispatches"][0]["tile_grid"]["vector"] = [32, 32, 1]
+    disp_strict["dispatches"][0]["runs"]["mpact"]["runs"] = 2
+    disp_strict["dispatches"][0]["runs"]["mpact"]["cycles"]["kernel"] = 1051
+    res_disp = baseline.compare_reports(disp_base, disp_strict, tolerance=0.05)
+    self.assertEqual(
+        [d.metric for d in res_disp.regressions],
+        ["zvt.lowered", "cycles.kernel"],
+    )
+    self.assertEqual(
+        [d.metric for d in res_disp.structural],
+        ["tile_grid.vector", "zvt.candidate", "runs"],
+    )
+
+    # Invalid tolerances raise ValueError and exit 2 in CLI.
+    for bad in (-0.01, float("nan"), float("inf"), True):
+      with self.assertRaises(ValueError):
+        baseline.validate_tolerance(bad)
+
+    with tempfile.TemporaryDirectory() as tmp:
+      b_path = os.path.join(tmp, "b.json")
+      a_path = os.path.join(tmp, "a.json")
+      with open(b_path, "w") as f:
+        f.write(baseline.format_baseline(base))
+      with open(a_path, "w") as f:
+        f.write(baseline.format_baseline(at_boundary))
+      code, _, _ = _run_cli(["diff", b_path, a_path, "--check"])
+      self.assertEqual(code, 1)
+      code, _, _ = _run_cli(
+          ["diff", b_path, a_path, "--check", "--tolerance=0.05"])
+      self.assertEqual(code, 0)
+      code, _, stderr = _run_cli(
+          ["diff", b_path, a_path, "--check", "--tolerance=-0.1"])
+      self.assertEqual(code, 2)
+      self.assertIn("invalid baseline tolerance", stderr)
 
 
 if __name__ == "__main__":

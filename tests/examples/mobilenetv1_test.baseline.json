@@ -1,0 +1,55 @@
+{
+  "schema": "coralnpu.baseline.v1",
+  "scope": "summary",
+  "target": {
+    "triple": "riscv32-unknown-unknown-eabi-elf",
+    "abi": "ilp32",
+    "vlen": 128,
+    "float": true,
+    "zvt": true,
+    "itcm_kb": 8,
+    "dtcm_kb": 32,
+    "num_vector_registers": 32
+  },
+  "simulators": [
+    "mpact"
+  ],
+  "summary": {
+    "firmware": {
+      "itcm_used": 2944,
+      "dtcm_used": 272
+    },
+    "work": {
+      "ops": {
+        "macs": 10129408
+      }
+    },
+    "zvt": {
+      "mac_rate": 1.0
+    },
+    "simulators": {
+      "mpact": {
+        "cycles": {
+          "total": 1109994,
+          "kernel": 1101483
+        },
+        "instret": {
+          "kernel": 1101222
+        },
+        "mem_traffic": {
+          "ddr": {
+            "read_bytes": 13247904,
+            "write_bytes": 1651616
+          }
+        },
+        "memory": {
+          "heap_used": 4144,
+          "stack_peak": 1312
+        },
+        "zvt": {
+          "mac_rate": 1.0
+        }
+      }
+    }
+  }
+}

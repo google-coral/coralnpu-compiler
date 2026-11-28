@@ -46,7 +46,7 @@ MPACT in one pass.
     stays `manual` with `timeout = "eternal"`.
   - **Eliminating `tests/examples/`**: Moving AOT tests into `metrics/tests/`
     would pull network downloads into `//metrics/tests/...` and collide with
-    active [pytorch_examples.md](pytorch_examples.md).
+    active [pytorch_examples.md](../changes/pytorch_examples.md).
   - **Migrating to `tools/check_gen` / `iree-check-module`**: Embedded constants
     alter HAL bindings and break `iree-run-module` FPGA lab tarballs.
   - **FPGA variants for the six new small micro-benchmarks**: Tiny `~2.5K–25K`-
@@ -85,7 +85,7 @@ pass checks `reference.npy`, writes `report.{md,json}`, and ratchets
   Bash/runfiles builder with `_coralnpu_update_baseline`. Keep
   `coralnpu_workload_report` as a thin wrapper forwarding `highmem` and
   `stats_collect`, and centralize high-memory linker/DTCM flags under `highmem =
-  False` on `coralnpu_bytecode_module`.
+  False` on `coralnpu_bytecode_module` (`build_tools/bazel/bytecode_module.bzl`).
 - **7-Kernel Micro-Benchmark Suite & Splat Validation (`CL 2a`,
   [benchmarks.md §1](../benchmarks.md))**: Declare seven orthogonal kernels
   directly in `metrics/tests/report/BUILD.bazel` (`mlp_f32`, `matmul_bf16`,
@@ -98,8 +98,9 @@ pass checks `reference.npy`, writes `report.{md,json}`, and ratchets
   `--expected_f32_threshold=1e-3` on `mlp_f32`), refreshed by
   `//metrics/tests/report:update_baselines`.
 - **Shared Simulator Starlark Base (`CL 2b`,
-  [metrics.md §3.2](../metrics.md))**: Extract `simulator_libs`,
-  `simulator_env`, `simulator_compile_tags`, and `simulator_test_tags` into
+  [metrics.md §3.2](../metrics.md))**: Extract `canonical_simulator`,
+  `canonical_simulators`, `simulator_libs`, `simulator_env`,
+  `simulator_compile_tags`, and `simulator_test_tags` into
   `//build_tools/bazel:simulator.bzl`, normalizing `"hw"` -> `"fpga"` and
   leaving `LD_LIBRARY_PATH` unset on `mpact`. Migrate `metrics/tools/defs.bzl`,
   `tests/examples/defs.bzl`, `tests/defs.bzl`, and `tests/fpga/BUILD.bazel`
@@ -113,16 +114,16 @@ pass checks `reference.npy`, writes `report.{md,json}`, and ratchets
   `examples/`, baseline all six CI MPACT models, and add
   `//tests/examples:update_baselines`.
 
-| Edge Case / Invariant                             | Handling & Guarantee                                                                                                           |
-| :------------------------------------------------ | :----------------------------------------------------------------------------------------------------------------------------- |
-| Multi-file `py_binary` `runner_tool`              | Private `_coralnpu_metrics_gate_test` uses `executable = True` (`native_test` fails `rootpath`).                               |
-| Child `py_binary` runfiles & `PYTHONPATH`         | Strip `RUNFILES_MANIFEST_*`, keep `RUNFILES_DIR`, verify no leaked `PYTHONPATH` in Stage 2.                                    |
-| `highmem = True` with caller linker dep           | Deduplicate `coralnpu_tcm_highmem{_ld,.ld}` in `srcs`; `moonshine_test` gains `--iree-scheduling-optimize-bindings=false`.     |
-| `"hw"` alias across wrappers and Python           | Canonicalize `"hw"` -> `"fpga"` in `simulator.bzl`, macros, and `workload_report.py`.                                          |
-| Verilator `stats_collect = ""` vs. stack coverage | Same `.vmfb` runs on MPACT with `stack`; deterministic RV32 `stack_peak` is byte-exact.                                        |
-| Numerical mismatch during test or refresh         | Runner exits `1`; test and updater fail while still writing `report.{md,json}`.                                                |
-| Heavy AOT MPACT tracing (`mobilenetv1*`)          | Opt down per target to `stats_collect = "stack,mem"`; keeps 100% of baselined metrics.                                         |
-| LGPL `@libftdi1`/`@libusb` isolation              | FPGA tests and `mlp_f32_fpga_lab_tar` stay `manual`; wildcard CI builds exclude them.                                          |
+| Edge Case / Invariant                             | Handling & Guarantee                                                                                                       |
+| :------------------------------------------------ | :------------------------------------------------------------------------------------------------------------------------- |
+| Multi-file `py_binary` `runner_tool`              | Private `_coralnpu_metrics_gate_test` uses `executable = True` (`native_test` fails `rootpath`).                           |
+| Child `py_binary` runfiles & `PYTHONPATH`         | Strip `RUNFILES_MANIFEST_*`, keep `RUNFILES_DIR`, and assert no leaked `PYTHONPATH` in `mock_py_runner.py`.                |
+| `highmem = True` with caller linker dep           | Deduplicate `coralnpu_tcm_highmem{_ld,.ld}` in `srcs`; `moonshine_test` gains `--iree-scheduling-optimize-bindings=false`. |
+| `"hw"` alias across wrappers and Python           | Canonicalize `"hw"` -> `"fpga"` in `simulator.bzl`, macros, and `workload_report.py`.                                      |
+| Verilator `stats_collect = ""` vs. stack coverage | Same `.vmfb` runs on MPACT with `stack`; deterministic RV32 `stack_peak` is byte-exact.                                    |
+| Numerical mismatch during test or refresh         | Runner exits `1`; test and updater fail while still writing `report.{md,json}`.                                            |
+| Heavy AOT MPACT tracing (`mobilenetv1*`)          | Opt down per target to `stats_collect = "stack,mem"`; keeps 100% of baselined metrics.                                     |
+| LGPL `@libftdi1`/`@libusb` isolation              | FPGA tests and `mlp_f32_fpga_lab_tar` stay `manual`; wildcard CI builds exclude them.                                      |
 
 ### Alternatives Considered
 
@@ -141,8 +142,8 @@ pass checks `reference.npy`, writes `report.{md,json}`, and ratchets
   suites, renames `mlp_f32`, and orphans side-by-side multi-simulator reports.
 - **Moving `tests/examples/` under `metrics/tests/` or editing
   `examples/utils.py`**: Pulls network downloads into `//metrics/tests/...`,
-  collides with [pytorch_examples.md](pytorch_examples.md), or pollutes
-  user-facing examples.
+  collides with [pytorch_examples.md](../changes/pytorch_examples.md), or
+  pollutes user-facing examples.
 - **11-kernel matrix or 3-model AOT subset**: An 11-kernel matrix adds
   overlapping `f32` noise. Gating only 3 AOT models leaves `f32` DS-CNN examples
   unratcheted; we accept serial refresh cost across all 6 CI models for full
@@ -191,31 +192,36 @@ pass checks `reference.npy`, writes `report.{md,json}`, and ratchets
 
 ### Stage 2 (`CL 2b`): Shared Simulator Helper & AOT Example Baselines
 
-- [ ] **Step 4 (`build_tools/bazel/simulator.bzl`, `metrics/tools/defs.bzl`,
+- [x] **Step 4 (`build_tools/bazel/simulator.bzl`, `metrics/tools/defs.bzl`,
   `tests/examples/defs.bzl`, `tests/defs.bzl`, `tests/fpga/BUILD.bazel`)**:
   Extract `//build_tools/bazel:simulator.bzl` per
   [metrics.md §3.2](../metrics.md) and migrate all four callers (`_mlir` +
   `_vmfb` compile tags, `highmem = True` on `coralnpu_bytecode_module`,
   `fpga_tests_tar` untouched).
-- [ ] **Step 5 (`examples/*/`, `tests/examples/{defs.bzl,BUILD.bazel}`,
-  `tests/examples/*.baseline.json`)**: Pin the four mutable GitHub URLs to
-  commit SHAs. Wire `coralnpu_example_test` onto `coralnpu_metrics_gate`
-  (preserving `requires-network` and defaulting `stats_collect = ""` on
-  Verilator) and drop the stale CI comment on `mobilenetv1_tflite_test`. Measure
-  MPACT latency (`stack,mem` only if needed) and bootstrap all six CI baselines
-  via `bazel run --config=dev //tests/examples:update_baselines`.
-- [ ] **Stage 2 Tests (`tests/examples/`, `tests/fpga:ci`,
+- [x] **Step 5 (`examples/*/`, `metrics/tools/{baseline.py,workload_report.py,defs.bzl}`,
+  `tests/examples/{defs.bzl,BUILD.bazel}`, `tests/examples/*.baseline.json`)**:
+  Pin the four mutable GitHub URLs to commit SHAs. Add summary-scope
+  (`SUMMARY_METRIC_RULES`, `--baseline-scope`) and fractional `--tolerance`
+  support in `baseline.py`, `workload_report.py`, and `defs.bzl`. Wire
+  `coralnpu_example_test` onto `coralnpu_metrics_gate` (preserving
+  `requires-network`, defaulting `stats_collect = ""` on Verilator, and gating
+  with summary scope + `+5%` tolerance), drop the stale CI comment on
+  `mobilenetv1_tflite_test`, and bootstrap all six CI baselines via `bazel run
+  --config=dev //tests/examples:update_baselines`.
+- [x] **Stage 2 Tests (`metrics/tests/tools/{baseline_test.py,report_test.py,metrics_gate_test.bzl,simulator_test.bzl}`,
+  `tests/examples/{example_test_analysis_test.bzl,...}`, `tests/fpga:ci`,
   `tests/verilator:ci`)**:
   - *Positive*: Verify `simulator.bzl` behavior (`"hw"` -> `"fpga"`, unset
-    `LD_LIBRARY_PATH` on `mpact`, FPGA tag scoping), nested `py_binary`
-    `PYTHONPATH` isolation, and analysis of
-    `//tests/examples:anomaly_detection_verilator_test`. Run `bazel test
+    `LD_LIBRARY_PATH` on `mpact`, FPGA tag scoping), summary-scope extraction,
+    `--baseline-scope`, fractional tolerance, nested `py_binary` `PYTHONPATH`
+    isolation, and analysis of `tests/examples/` targets. Run `bazel test
     --config=dev //metrics/tests/... //tests/examples:ci //tests/fpga:ci
     //tests/verilator:ci` and `//tests:ci`.
-  - *Negative / Fallback*: Verify perturbed-baseline regression failure on a CI
-    example target and verify `//tests/examples:update_baselines` refreshes a
+  - *Negative / Fallback*: Verify malformed summary containers, mismatched
+    `--baseline-scope` (`exit 2`), invalid tolerances, and perturbed-baseline
+    regressions fail, and verify `//tests/examples:update_baselines` refreshes a
     baseline cleanly.
-- [ ] **Final Build, Doc & Archive Sync**: Verify `metrics/README.md`,
+- [x] **Final Build, Doc & Archive Sync**: Verify `metrics/README.md`,
   [metrics.md](../metrics.md), [benchmarks.md](../benchmarks.md) (merging
   per-stage edits and updating `## TODOs`), and [INDEX.md](../INDEX.md)
   (`CL 2b`), `git mv` this doc to
@@ -237,26 +243,45 @@ pass checks `reference.npy`, writes `report.{md,json}`, and ratchets
   `//runtime/sim/fpga:libcoralnpu_simulator_fpga.so`. Added
   `metrics_gate_py_runner_test`, `metrics_gate_updater_failure_test`, and
   `metrics_gate_analysis_tests` to [metrics.md](../metrics.md) §3.2.
+- **Stage 2 (`CL 2b`) MPACT AOT Latency & `PYTHONPATH` Isolation**: All six CI
+  AOT models complete MPACT inference with full `stats_collect =
+  "stack,inst,mem"` in `0.9 s`–`6.8 s` (`9.5 s` warm full-suite refresh), so
+  every target retains full `stack`, `inst`, and `mem` coverage without opting
+  down. Verified that `rules_python`'s 2-stage bootstrap (`PYTHONSAFEPATH=1` +
+  stage2 venv `sys.path`) does not set `PYTHONPATH`, and guarded nested
+  `py_binary` `PYTHONPATH`/`sys.path` isolation in
+  `metrics/tests/tools/mock_py_runner.py`. Added
+  `//metrics/tests/tools:simulator_tests` and
+  `//tests/examples:example_test_analysis_tests` to
+  [metrics.md](../metrics.md) §3.2.
+- **Stage 2 (`CL 2b`) Summary-Scope Tolerant AOT Baselines**: Gated the six CI
+  AOT example models using coarse `"scope": "summary"` baselines
+  (`SUMMARY_METRIC_RULES` in `baseline.py`) with `baseline_tolerance = "0.05"`
+  (`+5%` on `<=` cost counters, strict `>=` on `zvt.mac_rate` and
+  `work.ops.macs`) so routine IREE dispatch renames, fusion changes, and minor
+  CRT/codegen jitter do not churn presubmit.
 
 ---
 
 ## 4. Follow-Up Items (`benchmarks.md` / `metrics.md` TODOs / Buganizer `2161972`)
 
-- [ ] **Refresh Benchmark Baselines After Track 2 & Track 3 `#7`**
+- [x] **Refresh Benchmark Baselines After Track 2 & Track 3 `#7`**
   (`benchmarks.md` | `metrics/tests/report/`, `tests/examples/`): Re-run both
   `:update_baselines` suites once `metrics_zvt_and_dtcm`,
   `metrics_regalloc_migration`, `metrics_rvv_codegen`, and
-  `metrics_affinity_migration` land.
-- [ ] **FPGA-Only Large High-Memory DDR4 Benchmarks & Lab Tarball**
+  `metrics_affinity_migration` land *(superseded: Track 2 removed and Track 3
+  `#7` deferred in roadmap)*.
+- [x] **FPGA-Only Large High-Memory DDR4 Benchmarks & Lab Tarball**
   (`benchmarks.md` | `metrics/tests/report/BUILD.bazel`): Add manual high-memory
   FPGA-only shapes (e.g., `128x128x256` `i8->i32`/`f32`) packaged in a combined
   `benchmarks_fpga_lab_tar` to measure sustained Nexus DDR4 bandwidth without
   Verilator CI latency.
-- [ ] **Split & Trim `docs/design/metrics.md`** (`metrics.md` |
+- [x] **Split & Trim `docs/design/metrics.md`** (`metrics.md` |
   `docs/design/metrics.md`, `docs/design/INDEX.md`): Split `metrics.md`
   (`~1.4K` lines) into focused `metrics_runtime.md`, `metrics_compiler.md`, and
   `metrics_tools.md` docs and trim verbose sample report/JSON blocks in a
   standalone `[docs]` CL.
-- [ ] **Compact Single-Line `tile_grid` Arrays in `baseline.py`** (`metrics.md`
+- [x] **Compact Single-Line `tile_grid` Arrays in `baseline.py`** (`metrics.md`
   | `metrics/tools/baseline.py`): Format short integer arrays (`[16, 32, 64]`)
-  on one line if multi-dispatch AOT baseline diffs prove noisy in Gerrit.
+  on one line if multi-dispatch AOT baseline diffs prove noisy in Gerrit
+  *(superseded: AOT baselines use summary scope without `tile_grid`)*.

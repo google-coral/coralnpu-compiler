@@ -130,36 +130,52 @@ Keep these limits in mind:
 ## Presubmit baseline checks
 
 A `coralnpu_workload_report` (or `coralnpu_metrics_gate`) target can opt in to
-zero-tolerance regression ratcheting by setting `baseline =
-"<name>.baseline.json"` (a package-local filename storing a compact
-`coralnpu.baseline.v1` JSON snapshot). During `bazel test`, `workload_report.py`
-checks the merged report against the checked-in baseline via
-`metrics/tools/baseline.py`:
+regression ratcheting by setting `baseline = "<name>.baseline.json"` (a
+package-local filename storing a compact `coralnpu.baseline.v1` JSON snapshot).
+Two baseline scopes are supported:
 
-- Regressions in memory footprint, cycle/instruction counts, DDR read/write
-  bytes (`mem_traffic.ddr`), or Zvt lowering, and structural changes (target
-  config, simulator/dispatch set, `tile_grid`, `zvt.candidate`, or run counts)
-  fail the test (`exit 1`) and write `diff.md` to `test.outputs/` (instruction
-  mix and ITCM/DTCM/`other` traffic are intentionally unratcheted so
-  vectorization, Zvt lowering, and DTCM promotion do not fail presubmit).
+- **Dispatch scope (`baseline_scope = "dispatch"`, default)**: Used for the 7
+  curated micro-benchmarks (`metrics/tests/report/`). Enforces zero-tolerance
+  ratcheting on per-dispatch memory, cycles, instructions, DDR bytes, and Zvt
+  lowering, plus exact parity on target config, dispatch set, `tile_grid`,
+  `zvt.candidate`, and run counts.
+- **Summary scope (`baseline_scope = "summary"`,
+  `baseline_tolerance = "0.05"`)**: Default for the 6 CI AOT example models
+  (`tests/examples/`). Stores only whole-model summary totals (`firmware`,
+  `work.ops.macs`, `zvt.mac_rate`, and per-simulator `cycles`, `instret`,
+  `mem_traffic.ddr`, `memory`, `zvt.mac_rate`) so routine dispatch renames,
+  fusion shifts, and small (`<= +5%`) cost jitter do not churn baselines while
+  `> 5%` regressions and drops in `zvt.mac_rate` or offloaded `work.ops.macs`
+  still fail presubmit.
+
+During `bazel test`, `workload_report.py` checks the merged report against the
+checked-in baseline via `metrics/tools/baseline.py`:
+
+- Regressions exceeding `baseline_tolerance` (or any drop on `>=` / structural
+  mismatch on `==`) fail the test (`exit 1`) and write `diff.md` to
+  `test.outputs/` (instruction mix and ITCM/DTCM/`other` traffic are
+  intentionally unratcheted).
 - Pure improvements pass (`exit 0`), write `diff.md`, and print an
   `Improvements` table plus a refresh command to `stderr`.
 
 To refresh a baseline after an intentional change, run the target's generated
-updater or the package suite:
+updater or the package suite (`//metrics/tests/report:update_baselines` for
+offline micro-benchmarks, or `//tests/examples:update_baselines` for CI AOT
+example models):
 
 ```shell
 bazel run --config=dev //metrics/tests/report:mlp_f32_update_baseline
 bazel run --config=dev //metrics/tests/report:update_baselines
+bazel run --config=dev //tests/examples:update_baselines
 ```
 
 For offline A/B report diffing or updating CI-only FPGA baselines from a
 downloaded `test.outputs/report.json` artifact, use `//metrics/tools:baseline`:
 
 ```shell
-bazel run --config=dev //metrics/tools:baseline -- diff before.json after.json [--check]
+bazel run --config=dev //metrics/tools:baseline -- diff before.json after.json [--check] [--tolerance 0.05]
 bazel run --config=dev //metrics/tools:baseline -- update report.json \
-  --output metrics/tests/report/<name>.baseline.json
+  [--scope summary] --output metrics/tests/report/<name>.baseline.json
 ```
 
 ## Compiler metrics
