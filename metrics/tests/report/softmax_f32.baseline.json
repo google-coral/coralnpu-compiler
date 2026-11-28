@@ -1,0 +1,83 @@
+{
+  "schema": "coralnpu.baseline.v1",
+  "target": {
+    "triple": "riscv32-unknown-unknown-eabi-elf",
+    "abi": "ilp32",
+    "vlen": 128,
+    "float": true,
+    "zvt": true,
+    "itcm_kb": 8,
+    "dtcm_kb": 32,
+    "num_vector_registers": 32
+  },
+  "simulators": [
+    "mpact",
+    "verilator"
+  ],
+  "dispatches": [
+    {
+      "executable": "main_dispatch_0",
+      "name": "main_dispatch_0_softmax_16x64xf32_dispatch_tensor_store",
+      "itcm_used": 2064,
+      "data_used": 272,
+      "tile_grid": {
+        "op": "linalg.generic",
+        "loops": [
+          16,
+          64
+        ],
+        "workgroup": [
+          16,
+          64
+        ],
+        "dtcm": [
+          16,
+          64
+        ],
+        "vector": [
+          1,
+          16
+        ]
+      },
+      "zvt": {
+        "candidate": false,
+        "lowered": false
+      },
+      "runs": {
+        "mpact": {
+          "runs": 1,
+          "cycles": {
+            "total": 4513,
+            "kernel": 4222
+          },
+          "instret": {
+            "kernel": 4213
+          },
+          "mem_traffic": {
+            "ddr": {
+              "read_bytes": 12288,
+              "write_bytes": 4096
+            }
+          },
+          "memory": {
+            "heap_used": 16,
+            "stack_peak": 272
+          }
+        },
+        "verilator": {
+          "runs": 1,
+          "cycles": {
+            "total": 24022,
+            "kernel": 23644
+          },
+          "instret": {
+            "kernel": 4213
+          },
+          "memory": {
+            "heap_used": 16
+          }
+        }
+      }
+    }
+  ]
+}

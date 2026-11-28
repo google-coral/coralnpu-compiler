@@ -12,14 +12,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@rules_python//python:defs.bzl", "py_test")
+load("@bazel_skylib//rules:write_file.bzl", "write_file")
+load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
-load("//metrics/tools:defs.bzl", "coralnpu_fpga_lab_tar")
+load(
+    "//metrics/tools:defs.bzl",
+    "coralnpu_fpga_lab_tar",
+    "coralnpu_metrics_gate",
+)
 load(
     ":fpga_lab_tar_analysis_test.bzl",
     "fake_coralnpu_workload",
     "fpga_lab_tar_analysis_test_suite",
     "mock_fpga_runner",
+)
+load(
+    ":metrics_gate_test.bzl",
+    "metrics_gate_analysis_test_suite",
 )
 
 package(
@@ -104,6 +113,101 @@ fpga_lab_tar_analysis_test_suite(
     name = "fpga_lab_tar_analysis_tests",
     mock_runner = ":mock_fpga_runner",
     valid_stage_target = ":mock_fpga_lab_tar_stage",
+)
+
+# Multi-file py_binary runner and synthetic bundle for coralnpu_metrics_gate CI
+# integration and Starlark analysis tests.
+py_library(
+    name = "mock_py_runner_helper",
+    srcs = ["mock_py_runner_helper.py"],
+    tags = ["manual"],
+)
+
+py_binary(
+    name = "mock_py_runner",
+    srcs = ["mock_py_runner.py"],
+    tags = ["manual"],
+    deps = [":mock_py_runner_helper"],
+)
+
+write_file(
+    name = "mock_gate_bundle",
+    out = "mock_gate.metrics.json",
+    content = [
+        '{"schema":"coralnpu.metrics.v1","executable":"mock_exe",' +
+        '"target":{"triple":"riscv32-unknown-unknown-eabi-elf","abi":"ilp32",' +
+        '"vlen":128,"float":true,"zvt":true,"dtcm_kb":32,' +
+        '"num_vector_registers":32},' +
+        '"dispatches":[{"name":"mock_dispatch","zvt":{"candidate":false,"lowered":false}}],' +
+        '"elf":{"regions":{"itcm":{"size":8192,"used":1024},' +
+        '"dtcm":{"size":32768,"used":128}}}}',
+    ],
+    tags = ["manual"],
+)
+
+write_file(
+    name = "mock_gate_data",
+    out = "mock_gate_data.txt",
+    content = ["MOCK_DATA_OK"],
+    tags = ["manual"],
+)
+
+write_file(
+    name = "mock_gate_baseline",
+    out = "mock_gate.baseline.json",
+    content = ["{}"],
+    tags = ["manual"],
+)
+
+coralnpu_metrics_gate(
+    name = "metrics_gate_py_runner_test",
+    compiler_metrics = ":mock_gate_bundle",
+    runner_args = [
+        "--data-file=$(rootpath :mock_gate_data)",
+        "--simulator={simulator}",
+        "--expected-collect=stack,mem",
+    ],
+    runner_data = [":mock_gate_data"],
+    runner_tool = ":mock_py_runner",
+    simulators = ["mpact"],
+    stats_collect = "stack,mem",
+    tags = ["ci"],
+)
+
+# Manual failing gate + CI sh_test proving _coralnpu_update_baseline exits 1
+# with the runner's diagnostic and leaves an existing baseline untouched.
+coralnpu_metrics_gate(
+    name = "mock_failing_gate",
+    baseline = "mock_gate.baseline.json",
+    compiler_metrics = ":mock_gate_bundle",
+    runner_args = [
+        "--data-file=$(rootpath :mock_gate_data)",
+        "--simulator={simulator}",
+        "--fail",
+    ],
+    runner_data = [":mock_gate_data"],
+    runner_tool = ":mock_py_runner",
+    simulators = ["mpact"],
+    tags = ["manual"],
+)
+
+sh_test(
+    name = "metrics_gate_updater_failure_test",
+    srcs = ["metrics_gate_updater_test.sh"],
+    args = [
+        "$(rootpath :mock_failing_gate_update_baseline)",
+        "metrics/tests/tools/mock_gate.baseline.json",
+    ],
+    data = [":mock_failing_gate_update_baseline"],
+    tags = ["ci"],
+)
+
+metrics_gate_analysis_test_suite(
+    name = "metrics_gate_analysis_tests",
+    mock_baseline = "mock_gate.baseline.json",
+    mock_bundle = ":mock_gate_bundle",
+    mock_data = ":mock_gate_data",
+    mock_runner = ":mock_py_runner",
 )
 
 test_suite(

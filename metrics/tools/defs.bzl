@@ -15,7 +15,6 @@
 """Bazel macros and rules for CoralNPU workload reports, baselines, and FPGA lab tarballs."""
 
 load("@bazel_skylib//lib:shell.bzl", "shell")
-load("@bazel_skylib//rules:native_binary.bzl", "native_test")
 load("@rules_pkg//pkg:providers.bzl", "PackageFilegroupInfo", "PackageFilesInfo")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 load("//build_tools/bazel:bytecode_module.bzl", "coralnpu_bytecode_module")
@@ -42,14 +41,66 @@ _SIMULATOR_LIBS = {
     "spike": "//runtime/sim/spike:libcoralnpu_simulator_spike.so",
 }
 
+def _canonical_simulator(sim):
+    """Canonicalizes simulator aliases (`"hw"` -> `"fpga"`) and rejects empty names."""
+    if not sim:
+        fail("simulator name must not be empty")
+    return "fpga" if sim == "hw" else sim
+
+def _canonical_simulators(simulators):
+    """Canonicalizes and deduplicates |simulators| in first-seen order."""
+    if not simulators:
+        fail("simulators must be a non-empty list")
+    result = []
+    for raw in simulators:
+        sim = _canonical_simulator(raw)
+        if sim not in result:
+            result.append(sim)
+    return result
+
 def _simulator_libs(simulators):
-    """Returns deduplicated simulator shared-library target labels for |simulators|."""
+    """Returns deduplicated simulator shared-library target labels for canonical |simulators|."""
     libs = []
     for sim in simulators:
         lib = _SIMULATOR_LIBS.get(sim)
         if lib and lib not in libs:
             libs.append(lib)
     return libs
+
+def _normalize_stats_collect(stats_collect, simulators):
+    """Validates |stats_collect| (string or `{sim: fields}` dict) and returns CLI specs."""
+    if type(stats_collect) == "string":
+        if ":" in stats_collect:
+            fail(
+                "string stats_collect applies globally and must not contain ':'; " +
+                "use a {simulator: fields} dict for per-simulator overrides, got %r" %
+                stats_collect,
+            )
+        return [stats_collect]
+    if type(stats_collect) != "dict":
+        fail(
+            "stats_collect must be a string or dict, got %s" %
+            type(stats_collect),
+        )
+    by_sim = {}
+    for raw_sim, fields in stats_collect.items():
+        if type(raw_sim) != "string" or type(fields) != "string":
+            fail(
+                "stats_collect dict must map simulator strings to collector " +
+                "strings, got (%r: %r)" % (raw_sim, fields),
+            )
+        sim = _canonical_simulator(raw_sim)
+        if sim not in simulators:
+            fail(
+                "stats_collect simulator %r is not in simulators %r" %
+                (raw_sim, simulators),
+            )
+        if sim in by_sim:
+            fail(
+                "duplicate stats_collect entry for canonical simulator %r" % sim,
+            )
+        by_sim[sim] = fields
+    return ["%s:%s" % (sim, by_sim[sim]) for sim in simulators if sim in by_sim]
 
 _UNSAFE_BASELINE_CHARS = (" ", "\t", "\n", "\r", "$", "\\", "'", '"')
 
@@ -428,54 +479,149 @@ def coralnpu_fpga_lab_tar(
         tags = tar_tags,
     )
 
-def _runfiles_preamble():
-    """Returns Bash preamble lines establishing the `bazel run` runfiles contract."""
-    return [
-        'if [ -z "${BUILD_WORKSPACE_DIRECTORY:-}" ]; then',
-        '  echo "error: must be executed via bazel run (BUILD_WORKSPACE_DIRECTORY is unset)" >&2',
-        "  exit 1",
-        "fi",
+def _runfiles_preamble(require_workspace = False):
+    """Returns Bash preamble lines establishing the runfiles contract."""
+    lines = []
+    if require_workspace:
+        lines.extend([
+            'if [ -z "${BUILD_WORKSPACE_DIRECTORY:-}" ]; then',
+            '  echo "error: must be executed via bazel run (BUILD_WORKSPACE_DIRECTORY is unset)" >&2',
+            "  exit 1",
+            "fi",
+        ])
+    lines.extend([
         "unset RUNFILES_MANIFEST_FILE RUNFILES_MANIFEST_ONLY",
-        # Export RUNFILES_DIR only when unset so child updaters invoked from a
-        # suite inherit the suite's merged .runfiles directory.
+        # Export RUNFILES_DIR only when unset so child executables inherit an
+        # enclosing suite or test runner's merged .runfiles directory.
         'if [ -z "${RUNFILES_DIR:-}" ] && [ -d "$0.runfiles" ]; then',
         '  RUNFILES_DIR="$(cd "$0.runfiles" && pwd)"',
         "  export RUNFILES_DIR",
         "fi",
+    ])
+    return lines
+
+def _executable_path(file):
+    """Returns a runfiles-relative executable path that never searches $PATH."""
+    return file.short_path if "/" in file.short_path else "./" + file.short_path
+
+def _build_metrics_gate_argv(ctx, extra_args = []):
+    """Builds the shell-quoted workload_report command shared by gate test and updater."""
+    cmd = [
+        shell.quote(_executable_path(ctx.executable.workload_report)),
+        shell.quote("--runner=%s" % _executable_path(ctx.executable.runner_tool)),
+        shell.quote("--compiler-metrics=%s" % ctx.file.compiler_metrics.short_path),
     ]
+    for sim in ctx.attr.simulators:
+        cmd.append(shell.quote("--simulator=%s" % sim))
+    for lib in ctx.files.simulator_libs:
+        cmd.append(shell.quote("--simulator-lib=%s" % lib.short_path))
+    for spec in ctx.attr.stats_collect_args:
+        cmd.append(shell.quote("--stats-collect=%s" % spec))
+    for arg in ctx.attr.runner_args:
+        expanded = ctx.expand_location(arg, targets = ctx.attr.runner_data)
+        cmd.append(shell.quote("--runner-arg=%s" % expanded))
+    cmd.extend(extra_args)
+    return cmd
+
+def _build_metrics_gate_runfiles(ctx, extra_files = [], extra_runfiles = []):
+    """Stages runner_tool, runner_data, simulator libs, and transitive runfiles."""
+    files = [
+        ctx.file.compiler_metrics,
+        ctx.executable.workload_report,
+        ctx.executable.runner_tool,
+    ] + ctx.files.runner_data + ctx.files.simulator_libs + list(extra_files)
+    transitive = [
+        ctx.attr.workload_report[DefaultInfo].default_runfiles,
+        ctx.attr.runner_tool[DefaultInfo].default_runfiles,
+    ] + [
+        dep[DefaultInfo].default_runfiles
+        for dep in ctx.attr.runner_data
+    ] + [
+        lib[DefaultInfo].default_runfiles
+        for lib in ctx.attr.simulator_libs
+    ] + list(extra_runfiles)
+    return ctx.runfiles(files = files).merge_all(transitive)
+
+_METRICS_GATE_COMMON_ATTRS = {
+    "workload_report": attr.label(
+        default = Label("//metrics/tools:workload_report"),
+        executable = True,
+        cfg = "target",
+    ),
+    "runner_tool": attr.label(
+        mandatory = True,
+        executable = True,
+        cfg = "target",
+    ),
+    "compiler_metrics": attr.label(
+        mandatory = True,
+        allow_single_file = True,
+    ),
+    "runner_data": attr.label_list(allow_files = True),
+    "simulator_libs": attr.label_list(allow_files = True),
+    "simulators": attr.string_list(mandatory = True, allow_empty = False),
+    "stats_collect_args": attr.string_list(),
+    "runner_args": attr.string_list(),
+}
+
+def _coralnpu_metrics_gate_test_impl(ctx):
+    """Generates the Bash test wrapper that execs workload_report with "$@"."""
+    script = ctx.actions.declare_file(ctx.label.name + ".sh")
+
+    extra_args = []
+    extra_files = []
+    if ctx.file.baseline != None:
+        extra_args.append(
+            shell.quote("--baseline=%s" % ctx.file.baseline.short_path),
+        )
+        extra_files.append(ctx.file.baseline)
+    for hint in ctx.attr.update_hints:
+        extra_args.append(shell.quote("--update-hint=%s" % hint))
+
+    wr_cmd = _build_metrics_gate_argv(ctx, extra_args = extra_args)
+    lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+    ] + _runfiles_preamble(require_workspace = False) + [
+        "exec " + " ".join(wr_cmd) + ' "$@"',
+    ]
+    ctx.actions.write(
+        output = script,
+        content = "\n".join(lines) + "\n",
+        is_executable = True,
+    )
+
+    runfiles = _build_metrics_gate_runfiles(ctx, extra_files = extra_files)
+    return [DefaultInfo(executable = script, runfiles = runfiles)]
+
+_coralnpu_metrics_gate_test = rule(
+    implementation = _coralnpu_metrics_gate_test_impl,
+    attrs = _METRICS_GATE_COMMON_ATTRS | {
+        "baseline": attr.label(allow_single_file = True),
+        "update_hints": attr.string_list(),
+    },
+    test = True,
+)
 
 def _coralnpu_update_baseline_impl(ctx):
     """Generates a Bash wrapper that runs workload_report and updates a baseline."""
     script = ctx.actions.declare_file(ctx.label.name + ".sh")
-
-    wr_cmd = [
-        shell.quote(ctx.executable.workload_report.short_path),
-        shell.quote("--run-module=%s" % ctx.executable.run_module.short_path),
-        shell.quote("--module=%s" % ctx.file.module.short_path),
-        shell.quote("--compiler-metrics=%s" % ctx.file.compiler_metrics.short_path),
-        shell.quote("--function=%s" % ctx.attr.function),
-        '"--output-dir=$tmpdir"',
-    ]
-    for sim in ctx.attr.simulators:
-        wr_cmd.append(shell.quote("--simulator=%s" % sim))
-    for lib in ctx.files.simulator_libs:
-        wr_cmd.append(shell.quote("--simulator-lib=%s" % lib.short_path))
-    for flag in ctx.attr.run_module_flags:
-        wr_cmd.append(shell.quote("--flag=%s" % flag))
-    for value in ctx.attr.inputs:
-        wr_cmd.append(shell.quote("--input=%s" % value))
+    wr_cmd = _build_metrics_gate_argv(
+        ctx,
+        extra_args = ['"--output-dir=$tmpdir"'],
+    )
 
     lines = [
         "#!/usr/bin/env bash",
         "set -euo pipefail",
-    ] + _runfiles_preamble() + [
+    ] + _runfiles_preamble(require_workspace = True) + [
         # Normalize to an absolute path in case TMPDIR is relative so
         # baseline.py does not resolve it against BUILD_WORKING_DIRECTORY.
         'tmpdir="$(cd "$(mktemp -d)" && pwd)"',
         'trap \'rm -rf "$tmpdir"\' EXIT',
         " ".join(wr_cmd) + " >/dev/null",
         '%s update "$tmpdir/report.json" --output "$BUILD_WORKSPACE_DIRECTORY"%s' % (
-            shell.quote(ctx.executable.baseline_tool.short_path),
+            shell.quote(_executable_path(ctx.executable.baseline_tool)),
             shell.quote("/" + ctx.attr.baseline_path),
         ),
     ]
@@ -485,49 +631,21 @@ def _coralnpu_update_baseline_impl(ctx):
         is_executable = True,
     )
 
-    runfiles = ctx.runfiles(
-        files = [
-            ctx.file.module,
-            ctx.file.compiler_metrics,
-            ctx.executable.workload_report,
-            ctx.executable.baseline_tool,
-            ctx.executable.run_module,
-        ] + ctx.files.simulator_libs,
-    ).merge_all([
-        ctx.attr.workload_report[DefaultInfo].default_runfiles,
-        ctx.attr.baseline_tool[DefaultInfo].default_runfiles,
-        ctx.attr.run_module[DefaultInfo].default_runfiles,
-    ] + [
-        lib[DefaultInfo].default_runfiles
-        for lib in ctx.attr.simulator_libs
-    ])
+    runfiles = _build_metrics_gate_runfiles(
+        ctx,
+        extra_files = [ctx.executable.baseline_tool],
+        extra_runfiles = [ctx.attr.baseline_tool[DefaultInfo].default_runfiles],
+    )
     return [DefaultInfo(executable = script, runfiles = runfiles)]
 
 _coralnpu_update_baseline = rule(
     implementation = _coralnpu_update_baseline_impl,
-    attrs = {
-        "workload_report": attr.label(
-            default = Label("//metrics/tools:workload_report"),
-            executable = True,
-            cfg = "target",
-        ),
+    attrs = _METRICS_GATE_COMMON_ATTRS | {
         "baseline_tool": attr.label(
             default = Label("//metrics/tools:baseline"),
             executable = True,
             cfg = "target",
         ),
-        "run_module": attr.label(
-            default = Label("@iree_core//tools:iree-run-module"),
-            executable = True,
-            cfg = "target",
-        ),
-        "module": attr.label(mandatory = True, allow_single_file = True),
-        "compiler_metrics": attr.label(mandatory = True, allow_single_file = True),
-        "simulator_libs": attr.label_list(allow_files = True),
-        "simulators": attr.string_list(mandatory = True, allow_empty = False),
-        "function": attr.string(default = "main"),
-        "run_module_flags": attr.string_list(),
-        "inputs": attr.string_list(),
         "baseline_path": attr.string(mandatory = True),
     },
     executable = True,
@@ -546,16 +664,14 @@ def _coralnpu_update_baselines_suite_impl(ctx):
     lines = [
         "#!/usr/bin/env bash",
         "set -uo pipefail",
-    ] + _runfiles_preamble() + [
+    ] + _runfiles_preamble(require_workspace = True) + [
         "passed=0",
         "failed=()",
     ]
     for label, exe in executables:
         lines.extend([
             "echo %s >&2" % shell.quote("Updating baseline via %s..." % label),
-            # Prefix "./" so root-package short_paths without "/" run from the
-            # runfiles working directory instead of searching $PATH.
-            "if %s; then" % shell.quote("./" + exe.short_path),
+            "if %s; then" % shell.quote(_executable_path(exe)),
             "  passed=$((passed + 1))",
             "else",
             "  failed+=(%s)" % shell.quote(label),
@@ -613,6 +729,103 @@ def coralnpu_update_baselines_suite(name, deps, tags = []):
         tags = _manual_tags(tags),
     )
 
+def coralnpu_metrics_gate(
+        name,
+        compiler_metrics,
+        runner_tool,
+        runner_args = [],
+        runner_data = [],
+        simulators = ["mpact"],
+        stats_collect = "stack,inst,mem",
+        baseline = None,
+        timeout = None,
+        tags = []):
+    """Runs an executable workload runner under workload_report and optional baseline gate.
+
+    Executes |runner_tool| (such as `iree-run-module` or an example `py_binary`)
+    via `//metrics/tools:workload_report` on |simulators|, writes `report.md`,
+    `report.json`, `runner_<sim>.log`, and (when |baseline| differs) `diff.md`
+    to undeclared test outputs, and ratchets against |baseline| when set. When
+    |baseline| is set, also emits a `manual` `<name>_update_baseline` target for
+    `bazel run`.
+
+    Args:
+      name: Name of the test target (and base name of `<name>_update_baseline`).
+      compiler_metrics: Label of the `.metrics.json` compiler bundle output.
+      runner_tool: Label of the executable runner target (`cfg = "target"`).
+      runner_args: List of arguments passed to |runner_tool| (`$(rootpath ...)`
+        expanded against |runner_data|; `{simulator}` substituted per run).
+      runner_data: List of data labels staged alongside |runner_tool| and
+        available for `$(rootpath ...)` expansion in |runner_args|.
+      simulators: Non-empty list of simulator backends (`"hw"` canonicalizes to
+        `"fpga"`).
+      stats_collect: Opt-in stats collectors as a string applied to all
+        simulators (default `"stack,inst,mem"`, must not contain `":"`) or a
+        `{simulator: fields}` dict whose keys are canonicalized and validated
+        against |simulators| (omitted simulators default to `"stack,inst,mem"`).
+      baseline: Optional package-local relative filename of a checked-in
+        `coralnpu.baseline.v1` JSON file to ratchet against.
+      timeout: Optional Bazel test timeout (defaults to Bazel's `"moderate"`).
+      tags: Additional tags for the test and updater targets.
+    """
+    canonical_sims = _canonical_simulators(simulators)
+    is_fpga = "fpga" in canonical_sims
+    stats_collect_args = _normalize_stats_collect(stats_collect, canonical_sims)
+    sim_libs = _simulator_libs(canonical_sims)
+
+    default_tags = ["driver=coralnpu", "target=coralnpu"] + [
+        "simulator=%s" % sim
+        for sim in canonical_sims
+    ]
+    all_tags = _add_unique_tags(tags, default_tags)
+
+    hints = []
+    if baseline != None:
+        _validate_baseline(baseline)
+        pkg = native.package_name()
+        pkg_label = "//" + pkg
+        baseline_rel = "%s/%s" % (pkg, baseline) if pkg else baseline
+        hints = [
+            "bazel run --config=dev %s:%s_update_baseline" % (pkg_label, name),
+        ]
+        if is_fpga:
+            hints.append(
+                "bazel run --config=dev //metrics/tools:baseline -- update " +
+                "<report.json> --output %s" % baseline_rel,
+            )
+
+        update_tags = _manual_tags(_strip_hw_tags(all_tags))
+        _coralnpu_update_baseline(
+            name = "%s_update_baseline" % name,
+            runner_tool = runner_tool,
+            compiler_metrics = compiler_metrics,
+            runner_data = runner_data,
+            simulator_libs = sim_libs,
+            simulators = canonical_sims,
+            stats_collect_args = stats_collect_args,
+            runner_args = runner_args,
+            baseline_path = baseline_rel,
+            tags = update_tags,
+        )
+
+    test_tags = (
+        _add_unique_tags(_manual_tags(all_tags), ["local", "exclusive"]) if is_fpga else all_tags
+    )
+    _coralnpu_metrics_gate_test(
+        name = name,
+        runner_tool = runner_tool,
+        compiler_metrics = compiler_metrics,
+        runner_data = runner_data,
+        simulator_libs = sim_libs,
+        simulators = canonical_sims,
+        stats_collect_args = stats_collect_args,
+        runner_args = runner_args,
+        baseline = baseline,
+        update_hints = hints,
+        timeout = timeout,
+        tags = test_tags,
+    )
+
 def coralnpu_workload_report(
         name,
         src,
@@ -622,24 +835,21 @@ def coralnpu_workload_report(
         compiler_flags = [],
         run_module_flags = [],
         deps = [],
+        highmem = False,
+        stats_collect = "stack,inst,mem",
         baseline = None,
         timeout = "short",
         tags = []):
     """Reports the compiler metrics and the runtime stats of a workload.
 
-    Compiles |src| with |compiler_flags| (<name>_module.vmfb), with its
-    compiler metrics bundles as a second output (<name>.metrics.json). The
-    test (metrics/tools/workload_report.py) runs |function| on |simulators|
-    with iree-run-module, |run_module_flags| and the runtime stats, and merges
-    the bundles and the stats with metrics/tools/report.py. It prints the
-    report and writes report.md, report.json, and (when |baseline| differs)
-    diff.md to its undeclared outputs
-    (bazel-testlogs/<package>/<name>/test.outputs/). Always emits an Apache-2.0
-    `<name>_workload` target providing `CoralNPUWorkloadInfo`. When |baseline|
-    is set, also emits a `manual` `<name>_update_baseline` target for
-    `bazel run`. When `"fpga"` is in |simulators|, scopes `local`/`exclusive`
-    tags strictly to `native_test` and auto-emits a `manual` `<name>_lab_tar`
-    target via `coralnpu_fpga_lab_tar`.
+    Compiles |src| with |compiler_flags| (`<name>_module.vmfb`) and its
+    compiler metrics bundles (`<name>.metrics.json`), emits an Apache-2.0
+    `<name>_workload` target (`CoralNPUWorkloadInfo`), and delegates execution
+    and optional baseline ratcheting to `coralnpu_metrics_gate` using
+    `@iree_core//tools:iree-run-module`. When `"fpga"` (or `"hw"`) is in
+    |simulators|, scopes `local`/`exclusive` tags strictly to the test target
+    and auto-emits a `manual` `<name>_lab_tar` target via
+    `coralnpu_fpga_lab_tar`.
 
     Args:
       name: Name of the test, and base name of the other targets.
@@ -647,21 +857,24 @@ def coralnpu_workload_report(
       inputs: The iree-run-module --input values of |function|, e.g.
         "4x8xf32=1".
       function: The function to run.
-      simulators: The simulators to run on (default: ["mpact"]).
+      simulators: The simulators to run on (default: ["mpact"]; `"hw"`
+        canonicalizes to `"fpga"`).
       compiler_flags: Extra iree-compile flags for the module.
       run_module_flags: Extra iree-run-module flags for the module.
       deps: Additional source files needed for compilation (e.g. linker
         scripts).
+      highmem: Whether to compile with the 1024 KiB high-memory configuration
+        (`coralnpu_bytecode_module(highmem = True)`).
+      stats_collect: Opt-in stats collectors passed to `coralnpu_metrics_gate`
+        (string or `{simulator: fields}` dict, default `"stack,inst,mem"`).
       baseline: Optional package-local relative filename of a checked-in
         `coralnpu.baseline.v1` JSON file to ratchet against.
-      timeout: Test timeout.
-      tags: Tags for all the targets.
+      timeout: Test timeout (default `"short"`).
+      tags: Tags for the targets.
     """
-    if not simulators:
-        fail("simulators must be a non-empty list")
-
+    canonical_sims = _canonical_simulators(simulators)
     metrics = "%s.metrics.json" % name
-    is_fpga = "fpga" in simulators
+    is_fpga = "fpga" in canonical_sims
 
     # Keep compilation, workload metadata, lab tarballs, and updaters sandboxed
     # even when callers pass hardware tags (`local`, `exclusive`) for FPGA runs.
@@ -672,6 +885,7 @@ def coralnpu_workload_report(
         src = src,
         flags = ["--iree-hal-target-device=coralnpu"] + compiler_flags,
         metrics_name = metrics,
+        highmem = highmem,
         deps = deps,
         tags = compile_tags,
         visibility = ["//visibility:private"],
@@ -689,73 +903,23 @@ def coralnpu_workload_report(
         tags = compile_tags,
     )
 
-    sim_libs = _simulator_libs(simulators)
-    args = [
-        "--run-module=$(rootpath @iree_core//tools:iree-run-module)",
+    runner_args = [
         "--module=$(rootpath :%s_module.vmfb)" % name,
-        "--compiler-metrics=$(rootpath :%s)" % metrics,
-        shell.quote("--function=%s" % function),
-    ]
-    args += [shell.quote("--simulator=%s" % sim) for sim in simulators]
-    args += ["--simulator-lib=$(rootpath %s)" % lib for lib in sim_libs]
-    args += [shell.quote("--flag=%s" % flag) for flag in effective_flags]
-    args += [shell.quote("--input=%s" % value) for value in inputs]
+        "--function=%s" % function,
+        "--simulator={simulator}",
+    ] + effective_flags + ["--input=%s" % value for value in inputs]
 
-    data = [
-        ":%s_module.vmfb" % name,
-        ":%s" % metrics,
-        "@iree_core//tools:iree-run-module",
-    ] + sim_libs
-
-    default_tags = ["driver=coralnpu", "target=coralnpu"] + [
-        "simulator=%s" % sim
-        for sim in simulators
-    ]
-    all_tags = _add_unique_tags(tags, default_tags)
-
-    if baseline != None:
-        _validate_baseline(baseline)
-        pkg = native.package_name()
-        pkg_label = "//" + pkg
-        baseline_rel = "%s/%s" % (pkg, baseline) if pkg else baseline
-        data.append(baseline)
-        args.append("--baseline=$(rootpath %s)" % baseline)
-        hints = [
-            "bazel run --config=dev %s:%s_update_baseline" % (pkg_label, name),
-        ]
-        if is_fpga:
-            hints.append(
-                "bazel run --config=dev //metrics/tools:baseline -- update " +
-                "<report.json> --output %s" % baseline_rel,
-            )
-        args += [shell.quote("--update-hint=%s" % hint) for hint in hints]
-
-        update_tags = _manual_tags(
-            _strip_hw_tags(all_tags) if is_fpga else all_tags,
-        )
-        _coralnpu_update_baseline(
-            name = "%s_update_baseline" % name,
-            module = ":%s_module.vmfb" % name,
-            compiler_metrics = ":%s" % metrics,
-            simulator_libs = sim_libs,
-            simulators = simulators,
-            function = function,
-            run_module_flags = effective_flags,
-            inputs = inputs,
-            baseline_path = baseline_rel,
-            tags = update_tags,
-        )
-
-    test_tags = (
-        _add_unique_tags(_manual_tags(all_tags), ["local", "exclusive"]) if is_fpga else all_tags
-    )
-    native_test(
+    coralnpu_metrics_gate(
         name = name,
-        src = "//metrics/tools:workload_report",
-        args = args,
-        data = data,
+        compiler_metrics = ":%s" % metrics,
+        runner_tool = "@iree_core//tools:iree-run-module",
+        runner_args = runner_args,
+        runner_data = [":%s_module.vmfb" % name],
+        simulators = canonical_sims,
+        stats_collect = stats_collect,
+        baseline = baseline,
         timeout = timeout,
-        tags = test_tags,
+        tags = tags,
     )
 
     if is_fpga:

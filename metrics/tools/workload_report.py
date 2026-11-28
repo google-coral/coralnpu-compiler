@@ -11,17 +11,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Workload report: runs a CoralNPU module and reports its metrics.
+"""Workload report: runs a CoralNPU workload runner and reports its metrics.
 
-For one workload, a module compiled for CoralNPU together with its compiler
-metrics bundles (iree-compile --coralnpu-dump-metrics-format=json), this
-tool runs a function with iree-run-module on each simulator, with the runtime
-stats (--coralnpu_stats_format=json and --coralnpu_stats_collect=stack,inst,mem),
-and merges the bundles and the stats with report.py.
-
-The iree-run-module flags (--flag, e.g. --device=coralnpu) and the inputs
-(--input, iree-run-module --input values) are passed through; the tool adds
-only the function, the simulator and the stats flags.
+For one workload with compiler metrics bundles (from iree-compile
+--coralnpu-dump-metrics-format=json), this tool executes an arbitrary --runner
+with repeatable --runner-arg arguments (substituting "{simulator}" with each
+canonical simulator name), injects CORALNPU_STATS_* environment variables and
+scoped LD_LIBRARY_PATH entries, and merges the compiler bundles with the
+runtime stats via report.py.
 
 It prints the report and output summary to stdout, prints baseline diffs and
 refresh hints to stderr, and writes these files to --output-dir (default
@@ -30,15 +27,20 @@ $TEST_UNDECLARED_OUTPUTS_DIR under `bazel test`):
   report.json              the report (schema "coralnpu.report.v1")
   diff.md                  the baseline diff (only when --baseline differs)
   stats_<simulator>.jsonl  the runtime stats of each simulator
+  runner_<simulator>.log   combined stdout/stderr of the runner
 
 Exits with status 0 on pass or pure improvement, 1 if a run fails, data is
 missing, or --baseline detects a regression or structural drift, and 2 if the
-bundles, footprint consistency, or --baseline file fail to load/validate.
+bundles, footprint consistency, --stats-collect specs, or --baseline file fail
+to load/validate.
 
 Usage:
-  workload_report.py --run-module iree-run-module --module model.vmfb \\
-      --compiler-metrics model.metrics.json --flag=--device=coralnpu \\
-      --simulator mpact --input 16x64xf32=1 --input 64x32xf32=0.5 \\
+  workload_report.py --runner iree-run-module \\
+      --compiler-metrics model.metrics.json \\
+      --simulator mpact --simulator verilator \\
+      --stats-collect mpact:stack,inst,mem --stats-collect verilator: \\
+      --runner-arg=--module=model.vmfb --runner-arg=--function=main \\
+      --runner-arg=--simulator={simulator} --runner-arg=--device=coralnpu \\
       [--simulator-lib lib.so] [--baseline model.baseline.json] \\
       [--update-hint 'bazel run --config=dev //pkg:target_update_baseline']
 """
@@ -53,22 +55,87 @@ import time
 from metrics.tools import baseline
 from metrics.tools import report
 
-# The opt-in collectors of the runtime stats.
-_STATS_COLLECT = "stack,inst,mem"
+# Default opt-in collectors of the runtime stats.
+# Keep _VALID_STATS_COLLECTORS in sync with
+# iree_hal_coralnpu_stats_collect_parse in metrics/runtime/stats_writer.c.
+_DEFAULT_STATS_COLLECT = "stack,inst,mem"
+_VALID_STATS_COLLECTORS = frozenset(("stack", "inst", "mem"))
 
 
-def _build_simulator_env(simulator_libs):
-  """Builds the subprocess env for iree-run-module.
+def _canonical_simulator(simulator):
+  """Canonicalizes simulator aliases ("hw" -> "fpga") and rejects empty names."""
+  if not simulator:
+    raise ValueError("simulator name must not be empty")
+  return "fpga" if simulator == "hw" else simulator
 
-  Strips ambient CORALNPU_SIMULATOR and CORALNPU_STATS_* variables and prepends
-  unique parent directories of |simulator_libs| to LD_LIBRARY_PATH so shared-lib
-  lookup is scoped strictly to iree-run-module.
+
+def _validate_collect_fields(fields):
+  """Validates a comma-separated collector string and returns its canonical form."""
+  if not fields:
+    return ""
+  tokens = []
+  for raw in fields.split(","):
+    token = raw.strip()
+    if token not in _VALID_STATS_COLLECTORS:
+      raise ValueError(f"invalid stats collector {token!r} in {fields!r} "
+                       "(expected 'stack', 'inst', or 'mem')")
+    if token not in tokens:
+      tokens.append(token)
+  return ",".join(tokens)
+
+
+def _parse_stats_collect(specs, simulators):
+  """Parses repeatable --stats-collect specs into a per-simulator mapping.
+
+  Each spec is either `<fields>` (global default) or `<sim>:<fields>`
+  (per-simulator override with `"hw"` canonicalized to `"fpga"`). Raises
+  ValueError on duplicate global specs, duplicate canonical simulator prefixes,
+  unknown simulator prefixes, or invalid collector tokens.
+  """
+  known = set(simulators)
+  global_collect = None
+  per_sim = {}
+  for spec in specs:
+    if ":" in spec:
+      raw_sim, raw_fields = spec.split(":", 1)
+      sim = _canonical_simulator(raw_sim) if raw_sim else ""
+      if sim not in known:
+        raise ValueError(f"unknown simulator {raw_sim!r} in "
+                         f"--stats-collect={spec!r} "
+                         f"(expected one of {', '.join(simulators)})")
+      if sim in per_sim:
+        raise ValueError(
+            f"duplicate --stats-collect override for simulator {sim!r}")
+      per_sim[sim] = _validate_collect_fields(raw_fields)
+    else:
+      if global_collect is not None:
+        raise ValueError("duplicate global --stats-collect specification")
+      global_collect = _validate_collect_fields(spec)
+
+  default = (_DEFAULT_STATS_COLLECT
+             if global_collect is None else global_collect)
+  return {sim: per_sim.get(sim, default) for sim in simulators}
+
+
+def _build_runner_env(simulator_libs, stats_path, stats_collect):
+  """Builds the subprocess env for the workload runner.
+
+  Strips ambient CORALNPU_SIMULATOR, CORALNPU_STATS_*, and RUNFILES_MANIFEST_*
+  variables (preserving CORALNPU_FPGA_SERIAL and RUNFILES_DIR), injects
+  CORALNPU_STATS_FORMAT/FILE (and CORALNPU_STATS_COLLECT when non-empty), and
+  prepends unique parent directories of |simulator_libs| to LD_LIBRARY_PATH.
   """
   env = {
       k: v
       for k, v in os.environ.items()
-      if k != "CORALNPU_SIMULATOR" and not k.startswith("CORALNPU_STATS_")
+      if k != "CORALNPU_SIMULATOR" and not k.startswith("CORALNPU_STATS_") and
+      not k.startswith("RUNFILES_MANIFEST_")
   }
+  env["CORALNPU_STATS_FORMAT"] = "json"
+  env["CORALNPU_STATS_FILE"] = os.path.abspath(stats_path)
+  if stats_collect:
+    env["CORALNPU_STATS_COLLECT"] = stats_collect
+
   lib_dirs = list(
       dict.fromkeys(
           os.path.dirname(os.path.abspath(path)) for path in simulator_libs))
@@ -79,34 +146,41 @@ def _build_simulator_env(simulator_libs):
   return env
 
 
-def run_simulator(args, simulator):
-  """Runs the module on |simulator|; returns its stats records and problems."""
+def run_simulator(args, simulator, stats_collect):
+  """Runs the workload runner on |simulator|; returns stats records and problems."""
   stats_path = os.path.join(args.output_dir, f"stats_{simulator}.jsonl")
-  # The runtime appends to the stats file: remove the stats of an earlier
-  # run.
-  if os.path.exists(stats_path):
-    os.remove(stats_path)
-  command = [
-      args.run_module,
-      f"--module={args.module}",
-      f"--function={args.function}",
-      f"--simulator={simulator}",
-      "--coralnpu_stats_format=json",
-      f"--coralnpu_stats_file={stats_path}",
-      f"--coralnpu_stats_collect={_STATS_COLLECT}",
-  ] + args.flag + [f"--input={value}" for value in args.input]
-  env = _build_simulator_env(args.simulator_lib)
+  log_path = os.path.join(args.output_dir, f"runner_{simulator}.log")
+  # Remove stale stats (runtime appends) and logs from earlier runs.
+  for stale_path in (stats_path, log_path):
+    if os.path.exists(stale_path):
+      os.remove(stale_path)
+
+  # Substitute only the literal `{simulator}` token so braces in unrelated
+  # runner arguments do not fail string formatting.
+  command = [args.runner] + [
+      arg.replace("{simulator}", simulator) for arg in args.runner_arg
+  ]
+  env = _build_runner_env(args.simulator_lib, stats_path, stats_collect)
+
   start = time.monotonic()
-  process = subprocess.run(command,
-                           stdout=subprocess.PIPE,
-                           stderr=subprocess.STDOUT,
-                           text=True,
-                           check=False,
-                           env=env)
+  try:
+    process = subprocess.run(command,
+                             stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT,
+                             text=True,
+                             encoding="utf-8",
+                             errors="replace",
+                             check=False,
+                             env=env)
+  except OSError as e:
+    return [], [f"cannot run {' '.join(command)}: {e}"]
+  with open(log_path, "w", encoding="utf-8") as f:
+    f.write(process.stdout)
   print(
-      f"{simulator}: ran {args.function} in "
+      f"{simulator}: ran {os.path.basename(args.runner)} in "
       f"{time.monotonic() - start:.1f} s",
       file=sys.stderr)
+
   problems = []
   # The output of a failed run tells why it failed.
   if process.returncode != 0:
@@ -125,10 +199,14 @@ def run_simulator(args, simulator):
 def _parse_args(argv):
   """Parses the command line arguments |argv|."""
   parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-  parser.add_argument("--run-module",
+  parser.add_argument("--runner",
                       required=True,
-                      help="Path to iree-run-module.")
-  parser.add_argument("--module", required=True, help="CoralNPU module.")
+                      help="Path to the executable workload runner.")
+  parser.add_argument("--runner-arg",
+                      action="append",
+                      default=[],
+                      help="Argument passed to --runner with {simulator} "
+                      "substituted (repeatable).")
   parser.add_argument("--compiler-metrics",
                       action="append",
                       required=True,
@@ -142,17 +220,13 @@ def _parse_args(argv):
                       action="append",
                       default=[],
                       help="Simulator shared library whose directory is added "
-                      "to LD_LIBRARY_PATH for iree-run-module (repeatable).")
-  parser.add_argument("--function", default="main", help="Function to run.")
-  parser.add_argument("--input",
+                      "to LD_LIBRARY_PATH for --runner (repeatable).")
+  parser.add_argument("--stats-collect",
                       action="append",
                       default=[],
-                      help="iree-run-module --input value (repeatable).")
-  parser.add_argument("--flag",
-                      action="append",
-                      default=[],
-                      help="iree-run-module flag, e.g. --device=coralnpu "
-                      "(repeatable).")
+                      help="Opt-in stats collectors as <fields> (global) or "
+                      "<sim>:<fields> (per-simulator override; repeatable, "
+                      "default stack,inst,mem).")
   parser.add_argument("--baseline",
                       help="Checked-in coralnpu.baseline.v1 JSON to check "
                       "against.")
@@ -172,28 +246,34 @@ def _parse_args(argv):
 
 
 def main(argv=None):
-  """Runs the module and writes the report; returns the exit status."""
+  """Runs the workload runner and writes the report; returns the exit status."""
   args = _parse_args(argv)
-  simulators = list(dict.fromkeys(args.simulator or ["mpact"]))
-  os.makedirs(args.output_dir, exist_ok=True)
-  # Load inputs up front so invalid bundles or baselines fail fast with exit 2
-  # before invoking any simulator.
+  # Load and validate inputs up front so invalid bundles, baselines, or
+  # collector specs fail fast with exit 2 before invoking any simulator.
   try:
+    simulators = list(
+        dict.fromkeys(
+            _canonical_simulator(sim) for sim in (args.simulator or ["mpact"])))
+    stats_collect_by_sim = _parse_stats_collect(args.stats_collect, simulators)
     bundles = report.load_bundles(args.compiler_metrics)
     expected = baseline.load_baseline(args.baseline) if args.baseline else None
   except (OSError, ValueError) as e:
     print(f"error: {e}", file=sys.stderr)
     return 2
 
+  os.makedirs(args.output_dir, exist_ok=True)
+
   records = []
   problems = []
   ok_simulators = []
   for simulator in simulators:
-    simulator_records, simulator_problems = run_simulator(args, simulator)
+    simulator_records, simulator_problems = run_simulator(
+        args, simulator, stats_collect_by_sim[simulator])
     records += simulator_records
     problems += simulator_problems
     if not simulator_problems:
       ok_simulators.append(simulator)
+
   try:
     merged = report.build_report(bundles, records)
   except ValueError as e:

@@ -97,18 +97,19 @@ def make_record(executable, name, code="OK", simulator="mpact", **values):
 
 
 def _write_fake_runner(path, record, extra_lines=()):
-  """Writes an executable fake iree-run-module shell script at |path|."""
+  """Writes an executable fake workload runner shell script at |path|."""
   record_json = json.dumps(record)
   lines = [
       "#!/bin/sh",
       *extra_lines,
       "for arg in \"$@\"; do",
       "  case \"$arg\" in",
-      "    --coralnpu_stats_file=*) file=\"${arg#*=}\" ;;",
       "    --fail) fail=1 ;;",
       "  esac",
       "done",
-      f"printf '%s\\n' '{record_json}' >> \"$file\"",
+      "if [ -n \"${CORALNPU_STATS_FILE:-}\" ]; then",
+      f"  printf '%s\\n' '{record_json}' >> \"$CORALNPU_STATS_FILE\"",
+      "fi",
       "exit ${fail:-0}",
   ]
   with open(path, "w") as f:
@@ -736,25 +737,33 @@ class ReportTest(unittest.TestCase):
     self.assertEqual(merged["dispatches"][0]["runs"]["mpact"]["runs"], 1)
 
   def test_workload_report(self):
-    """Tests workload_report exit codes, stale stats cleanup, and outputs."""
+    """Tests workload_report exit codes, stale stats cleanup, logs, and outputs."""
     with tempfile.TemporaryDirectory() as tmp:
       bundles_path = os.path.join(tmp, "bundles.json")
       with open(bundles_path, "w") as f:
         json.dump(make_bundle("a", [("d", True, True)]), f)
       args_path = os.path.join(tmp, "runner_args.txt")
+      env_path = os.path.join(tmp, "runner_env.txt")
       runner_path = _write_fake_runner(
-          os.path.join(tmp, "fake_run_module.sh"),
+          os.path.join(tmp, "fake_runner.sh"),
           make_record("a", "d"),
-          extra_lines=(f"printf '%s\\n' \"$@\" > '{args_path}'",),
+          extra_lines=(
+              f"printf '%s\\n' \"$@\" > '{args_path}'",
+              f"printf 'FORMAT=%s\\nCOLLECT=%s\\n' "
+              "\"${CORALNPU_STATS_FORMAT:-<UNSET>}\" "
+              f"\"${{CORALNPU_STATS_COLLECT:-<UNSET>}}\" > '{env_path}'",
+              "echo 'runner stdout line'",
+              "echo 'runner stderr line' >&2",
+          ),
       )
-      # Unreadable bundle returns 2.
+      # Unreadable bundle returns 2 before running the runner.
       self.assertEqual(
           workload_report.main([
-              f"--run-module={runner_path}",
-              "--module=m.vmfb",
+              f"--runner={runner_path}",
               f"--compiler-metrics={os.path.join(tmp, 'missing')}",
               f"--output-dir={tmp}",
           ]), 2)
+      self.assertFalse(os.path.exists(args_path))
       # Pre-populate a stale unbundled dispatch in stats_mpact.jsonl;
       # run_simulator must remove it before running.
       stats_path = os.path.join(tmp, "stats_mpact.jsonl")
@@ -762,31 +771,218 @@ class ReportTest(unittest.TestCase):
         f.write(json.dumps(make_record("stale", "x")) + "\n")
       self.assertEqual(
           workload_report.main([
-              f"--run-module={runner_path}",
-              "--module=m.vmfb",
+              f"--runner={runner_path}",
+              "--runner-arg=--module=m.vmfb",
+              "--runner-arg=--simulator={simulator}",
+              "--runner-arg=--meta={\"k\":1}",
               f"--compiler-metrics={bundles_path}",
               f"--output-dir={tmp}",
           ]), 0)
       with open(args_path) as f:
         runner_args = f.read().splitlines()
-      self.assertIn("--coralnpu_stats_collect=stack,inst,mem", runner_args)
-      # A failed simulator run returns 1 while still writing report.md and
-      # report.json.
-      os.remove(os.path.join(tmp, "report.md"))
-      os.remove(os.path.join(tmp, "report.json"))
+      self.assertEqual(
+          runner_args,
+          ["--module=m.vmfb", "--simulator=mpact", "--meta={\"k\":1}"],
+      )
+      with open(env_path) as f:
+        self.assertEqual(
+            f.read().splitlines(),
+            ["FORMAT=json", "COLLECT=stack,inst,mem"],
+        )
+      with open(os.path.join(tmp, "runner_mpact.log")) as f:
+        runner_log = f.read()
+      self.assertIn("runner stdout line", runner_log)
+      self.assertIn("runner stderr line", runner_log)
+      # Relative --output-dir still injects an absolute CORALNPU_STATS_FILE so a
+      # child runner that changes working directory writes to the expected file.
+      rel_dir = os.path.relpath(tmp, os.getcwd())
+      stats_file_capture = os.path.join(tmp, "stats_file_env.txt")
+      chdir_runner = _write_fake_runner(
+          os.path.join(tmp, "chdir_runner.sh"),
+          make_record("a", "d"),
+          extra_lines=(
+              "cd /",
+              f"printf '%s' \"$CORALNPU_STATS_FILE\" > '{stats_file_capture}'",
+          ),
+      )
       self.assertEqual(
           workload_report.main([
-              f"--run-module={runner_path}",
-              "--module=m.vmfb",
+              f"--runner={chdir_runner}",
               f"--compiler-metrics={bundles_path}",
-              "--flag=--fail",
+              f"--output-dir={rel_dir}",
+          ]), 0)
+      with open(stats_file_capture) as f:
+        injected_stats_file = f.read()
+      self.assertTrue(os.path.isabs(injected_stats_file))
+      self.assertEqual(injected_stats_file,
+                       os.path.abspath(os.path.join(tmp, "stats_mpact.jsonl")))
+
+      # A failed simulator run returns 1 while still writing report.md,
+      # report.json, and runner_<sim>.log.
+      os.remove(os.path.join(tmp, "report.md"))
+      os.remove(os.path.join(tmp, "report.json"))
+      os.remove(os.path.join(tmp, "runner_mpact.log"))
+      self.assertEqual(
+          workload_report.main([
+              f"--runner={runner_path}",
+              "--runner-arg=--fail",
+              f"--compiler-metrics={bundles_path}",
               f"--output-dir={tmp}",
           ]), 1)
       self.assertTrue(os.path.exists(os.path.join(tmp, "report.md")))
       self.assertTrue(os.path.exists(os.path.join(tmp, "report.json")))
+      self.assertTrue(os.path.exists(os.path.join(tmp, "runner_mpact.log")))
+
+  def test_workload_report_stats_collect_hw_and_env_isolation(self):
+    """Tests --stats-collect specs, hw->fpga canonicalization, and env isolation."""
+    with tempfile.TemporaryDirectory() as tmp:
+      bundles_path = os.path.join(tmp, "bundles.json")
+      with open(bundles_path, "w") as f:
+        json.dump(make_bundle("a", [("d", True, True)]), f)
+      capture_path = os.path.join(tmp, "captures.jsonl")
+      # Fake runner that records its simulator arg and key env vars, and emits
+      # a matching coralnpu.stats.v1 line for the canonical simulator.
+      runner_path = os.path.join(tmp, "env_runner.sh")
+      with open(runner_path, "w") as f:
+        f.write("\n".join([
+            "#!/bin/sh",
+            "sim=\"\"",
+            "for arg in \"$@\"; do",
+            "  case \"$arg\" in",
+            "    --simulator=*) sim=\"${arg#*=}\" ;;",
+            "  esac",
+            "done",
+            f"printf '%s|%s|%s|%s|%s|%s|%s|%s|%s\\n' \\",
+            "  \"$sim\" \\",
+            "  \"${CORALNPU_SIMULATOR:-<UNSET>}\" \\",
+            "  \"${CORALNPU_STATS_FORMAT:-<UNSET>}\" \\",
+            "  \"${CORALNPU_STATS_COLLECT:-<UNSET>}\" \\",
+            "  \"${CORALNPU_STATS_EXTRA:-<UNSET>}\" \\",
+            "  \"${CORALNPU_FPGA_SERIAL:-<UNSET>}\" \\",
+            "  \"${RUNFILES_DIR:-<UNSET>}\" \\",
+            "  \"${RUNFILES_MANIFEST_FILE:-<UNSET>}\" \\",
+            f"  \"${{RUNFILES_MANIFEST_ONLY:-<UNSET>}}\" >> '{capture_path}'",
+            "printf '{\"schema\":\"coralnpu.stats.v1\","
+            "\"dispatch\":{\"executable\":\"a\",\"name\":\"d\",\"ordinal\":0},"
+            "\"backend\":{\"simulator\":\"%s\"},"
+            "\"status\":{\"code\":\"OK\"}}\\n' \"$sim\" "
+            ">> \"$CORALNPU_STATS_FILE\"",
+        ]) + "\n")
+      os.chmod(runner_path, 0o755)
+
+      poisoned_env = {
+          "CORALNPU_SIMULATOR": "ambient_bad",
+          "CORALNPU_STATS_FORMAT": "pretty",
+          "CORALNPU_STATS_FILE": "/tmp/poison.jsonl",
+          "CORALNPU_STATS_COLLECT": "stack",
+          "CORALNPU_STATS_EXTRA": "poison",
+          "CORALNPU_FPGA_SERIAL": "NEXUS_7",
+          "RUNFILES_DIR": "/fake/runfiles",
+          "RUNFILES_MANIFEST_FILE": "/fake/manifest",
+          "RUNFILES_MANIFEST_ONLY": "1",
+      }
+      with mock.patch.dict(os.environ, poisoned_env):
+        # Global default "stack,mem", per-sim override verilator:"" (unset),
+        # and hw canonicalized + deduplicated with fpga.
+        code = workload_report.main([
+            f"--runner={runner_path}",
+            "--runner-arg=--simulator={simulator}",
+            f"--compiler-metrics={bundles_path}",
+            "--simulator=mpact",
+            "--simulator=verilator",
+            "--simulator=hw",
+            "--simulator=fpga",
+            "--stats-collect=stack,mem",
+            "--stats-collect=verilator:",
+            "--stats-collect=hw:stack",
+            f"--output-dir={tmp}",
+        ])
+      self.assertEqual(code, 0)
+      with open(capture_path) as f:
+        rows = [line.split("|") for line in f.read().splitlines()]
+      self.assertEqual(
+          rows,
+          [
+              [
+                  "mpact", "<UNSET>", "json", "stack,mem", "<UNSET>", "NEXUS_7",
+                  "/fake/runfiles", "<UNSET>", "<UNSET>"
+              ],
+              [
+                  "verilator", "<UNSET>", "json", "<UNSET>", "<UNSET>",
+                  "NEXUS_7", "/fake/runfiles", "<UNSET>", "<UNSET>"
+              ],
+              [
+                  "fpga", "<UNSET>", "json", "stack", "<UNSET>", "NEXUS_7",
+                  "/fake/runfiles", "<UNSET>", "<UNSET>"
+              ],
+          ],
+      )
+      for sim in ("mpact", "verilator", "fpga"):
+        self.assertTrue(os.path.exists(os.path.join(tmp, f"runner_{sim}.log")))
+
+      # Global empty --stats-collect= omits CORALNPU_STATS_COLLECT for all sims.
+      os.remove(capture_path)
+      with mock.patch.dict(os.environ, poisoned_env):
+        code = workload_report.main([
+            f"--runner={runner_path}",
+            "--runner-arg=--simulator={simulator}",
+            f"--compiler-metrics={bundles_path}",
+            "--simulator=mpact",
+            "--simulator=verilator",
+            "--stats-collect=",
+            f"--output-dir={tmp}",
+        ])
+      self.assertEqual(code, 0)
+      with open(capture_path) as f:
+        empty_rows = [line.split("|") for line in f.read().splitlines()]
+      self.assertEqual([row[0] for row in empty_rows], ["mpact", "verilator"])
+      self.assertEqual([row[3] for row in empty_rows], ["<UNSET>", "<UNSET>"])
+
+  def test_workload_report_invalid_stats_collect_exits_2(self):
+    """Tests invalid/duplicate --stats-collect specs exit 2 before running."""
+    with tempfile.TemporaryDirectory() as tmp:
+      bundles_path = os.path.join(tmp, "bundles.json")
+      with open(bundles_path, "w") as f:
+        json.dump(make_bundle("a", [("d", True, True)]), f)
+      sentinel_path = os.path.join(tmp, "ran.txt")
+      runner_path = _write_fake_runner(
+          os.path.join(tmp, "fake_runner.sh"),
+          make_record("a", "d"),
+          extra_lines=(f"touch '{sentinel_path}'",),
+      )
+      bad_cases = [
+          ["--simulator=mpact", "--stats-collect=bogus"],
+          ["--simulator=mpact", "--stats-collect=mpact:stack,bogus"],
+          ["--simulator=mpact", "--stats-collect=,"],
+          ["--simulator=mpact", "--stats-collect=stack,"],
+          ["--simulator=mpact", "--stats-collect=stack", "--stats-collect=mem"],
+          ["--simulator=mpact", "--stats-collect=", "--stats-collect="],
+          [
+              "--simulator=mpact", "--stats-collect=mpact:stack",
+              "--stats-collect=mpact:mem"
+          ],
+          [
+              "--simulator=fpga", "--stats-collect=hw:stack",
+              "--stats-collect=fpga:mem"
+          ],
+          ["--simulator=mpact", "--stats-collect=verilator:stack"],
+          ["--simulator=mpact", "--stats-collect=:stack"],
+          ["--simulator="],
+      ]
+      for extra_args in bad_cases:
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+          code = workload_report.main([
+              f"--runner={runner_path}",
+              f"--compiler-metrics={bundles_path}",
+              f"--output-dir={tmp}",
+          ] + extra_args)
+        self.assertEqual(code, 2, msg=f"case {extra_args}: {stderr.getvalue()}")
+        self.assertFalse(os.path.exists(sentinel_path),
+                         msg=f"case {extra_args}")
 
   def test_workload_report_simulator_lib_scoping(self):
-    """Tests --simulator-lib scopes LD_LIBRARY_PATH to iree-run-module only."""
+    """Tests --simulator-lib scopes LD_LIBRARY_PATH to the runner only."""
     with tempfile.TemporaryDirectory() as tmp:
       bundles_path = os.path.join(tmp, "bundles.json")
       with open(bundles_path, "w") as f:
@@ -799,15 +995,14 @@ class ReportTest(unittest.TestCase):
       lib_b = os.path.join(lib_dir_b, "libb.so")
       capture_path = os.path.join(tmp, "ld_path.txt")
       runner_path = _write_fake_runner(
-          os.path.join(tmp, "fake_run_module.sh"),
+          os.path.join(tmp, "fake_runner.sh"),
           make_record("a", "d"),
           extra_lines=(f"printf '%s' \"$LD_LIBRARY_PATH\" > '{capture_path}'",),
       )
 
       with mock.patch.dict(os.environ, {"LD_LIBRARY_PATH": "/existing/lib"}):
         code = workload_report.main([
-            f"--run-module={runner_path}",
-            "--module=m.vmfb",
+            f"--runner={runner_path}",
             f"--compiler-metrics={bundles_path}",
             f"--simulator-lib={lib_a}",
             f"--simulator-lib={lib_b}",
@@ -829,8 +1024,7 @@ class ReportTest(unittest.TestCase):
       }
       with mock.patch.dict(os.environ, env_without_ld, clear=True):
         code = workload_report.main([
-            f"--run-module={runner_path}",
-            "--module=m.vmfb",
+            f"--runner={runner_path}",
             f"--compiler-metrics={bundles_path}",
             f"--simulator-lib={lib_a}",
             f"--simulator-lib={lib_b}",
@@ -859,7 +1053,7 @@ class ReportTest(unittest.TestCase):
       def run_with_cycles(total_cycles):
         """Runs workload_report with a fake runner emitting |total_cycles|."""
         runner_path = _write_fake_runner(
-            os.path.join(tmp, "fake_run_module.sh"),
+            os.path.join(tmp, "fake_runner.sh"),
             make_record("a", "d", cycles={
                 "total": total_cycles,
                 "kernel": 150
@@ -870,8 +1064,7 @@ class ReportTest(unittest.TestCase):
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(
             stderr):
           code = workload_report.main([
-              f"--run-module={runner_path}",
-              "--module=m.vmfb",
+              f"--runner={runner_path}",
               f"--compiler-metrics={bundles_path}",
               f"--baseline={baseline_path}",
               "--update-hint=bazel run --config=dev //pkg:t_update_baseline",
@@ -914,7 +1107,7 @@ class ReportTest(unittest.TestCase):
       with open(structural_path, "w") as f:
         f.write(baseline.format_baseline(structural_base))
       runner_path = _write_fake_runner(
-          os.path.join(tmp, "fake_run_module.sh"),
+          os.path.join(tmp, "fake_runner.sh"),
           make_record("a", "d", cycles={
               "total": 200,
               "kernel": 150
@@ -924,8 +1117,7 @@ class ReportTest(unittest.TestCase):
       with contextlib.redirect_stdout(
           io.StringIO()), contextlib.redirect_stderr(stderr):
         code = workload_report.main([
-            f"--run-module={runner_path}",
-            "--module=m.vmfb",
+            f"--runner={runner_path}",
             f"--compiler-metrics={bundles_path}",
             f"--baseline={structural_path}",
             f"--output-dir={tmp}",
@@ -952,7 +1144,7 @@ class ReportTest(unittest.TestCase):
 
       sentinel_path = os.path.join(tmp, "ran.txt")
       runner_path = _write_fake_runner(
-          os.path.join(tmp, "fake_run_module.sh"),
+          os.path.join(tmp, "fake_runner.sh"),
           make_record("a", "d", cycles={"total": 999}),
           extra_lines=(f"touch '{sentinel_path}'",),
       )
@@ -963,8 +1155,7 @@ class ReportTest(unittest.TestCase):
         json.dump(report.build_report([bundle], []), f)
       for bad_path in (os.path.join(tmp, "missing.json"), wrong_schema_path):
         code = workload_report.main([
-            f"--run-module={runner_path}",
-            "--module=m.vmfb",
+            f"--runner={runner_path}",
             f"--compiler-metrics={bundles_path}",
             f"--baseline={bad_path}",
             f"--output-dir={tmp}",
@@ -986,11 +1177,10 @@ class ReportTest(unittest.TestCase):
       stderr = io.StringIO()
       with contextlib.redirect_stderr(stderr):
         code = workload_report.main([
-            f"--run-module={runner_path}",
-            "--module=m.vmfb",
+            f"--runner={runner_path}",
+            "--runner-arg=--fail",
             f"--compiler-metrics={bundles_path}",
             f"--baseline={baseline_path}",
-            "--flag=--fail",
             f"--output-dir={tmp}",
         ])
       self.assertEqual(code, 1)
@@ -1008,7 +1198,7 @@ class ReportTest(unittest.TestCase):
       # Exit-0 simulator with a health problem (stack overflow) also skips diff
       # and clears any stale diff.md.
       overflow_runner = _write_fake_runner(
-          os.path.join(tmp, "overflow_run_module.sh"),
+          os.path.join(tmp, "overflow_runner.sh"),
           make_record("a",
                       "d",
                       cycles={"total": 999},
@@ -1023,8 +1213,7 @@ class ReportTest(unittest.TestCase):
       with contextlib.redirect_stdout(
           io.StringIO()), contextlib.redirect_stderr(stderr):
         code = workload_report.main([
-            f"--run-module={overflow_runner}",
-            "--module=m.vmfb",
+            f"--runner={overflow_runner}",
             f"--compiler-metrics={bundles_path}",
             f"--baseline={baseline_path}",
             f"--output-dir={tmp}",
@@ -1033,6 +1222,56 @@ class ReportTest(unittest.TestCase):
       self.assertFalse(os.path.exists(stale_diff))
       self.assertIn("overflowed the stack", stderr.getvalue())
       self.assertNotIn("Baseline diff:", stderr.getvalue())
+
+  def test_workload_report_missing_runner_and_non_utf8_output(self):
+    """Tests OSError runner failures, stale log removal, and non-UTF-8 output."""
+    with tempfile.TemporaryDirectory() as tmp:
+      bundle = make_bundle("a", [("d", True, True)])
+      bundles_path = os.path.join(tmp, "bundles.json")
+      with open(bundles_path, "w") as f:
+        json.dump(bundle, f)
+
+      # Missing runner catches OSError into problems, removes stale log, and
+      # still writes report.{md,json}.
+      stale_log = os.path.join(tmp, "runner_mpact.log")
+      with open(stale_log, "w") as f:
+        f.write("stale log\n")
+      missing_runner = os.path.join(tmp, "does_not_exist")
+      stderr = io.StringIO()
+      with contextlib.redirect_stdout(
+          io.StringIO()), contextlib.redirect_stderr(stderr):
+        code = workload_report.main([
+            f"--runner={missing_runner}",
+            f"--compiler-metrics={bundles_path}",
+            f"--output-dir={tmp}",
+        ])
+      self.assertEqual(code, 1)
+      self.assertFalse(os.path.exists(stale_log))
+      self.assertTrue(os.path.exists(os.path.join(tmp, "report.md")))
+      self.assertTrue(os.path.exists(os.path.join(tmp, "report.json")))
+      self.assertIn("cannot run", stderr.getvalue())
+      with open(os.path.join(tmp, "report.json")) as f:
+        failed_report = json.load(f)
+      self.assertTrue(any("cannot run" in p for p in failed_report["problems"]))
+
+      # Non-UTF-8 runner output decodes with replacement instead of crashing.
+      non_utf8_runner = _write_fake_runner(
+          os.path.join(tmp, "non_utf8_runner.sh"),
+          make_record("a", "d", cycles={"total": 100}),
+          extra_lines=("printf '\\377\\376hello\\n'",),
+      )
+      with contextlib.redirect_stdout(
+          io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        code = workload_report.main([
+            f"--runner={non_utf8_runner}",
+            f"--compiler-metrics={bundles_path}",
+            f"--output-dir={tmp}",
+        ])
+      self.assertEqual(code, 0)
+      self.assertTrue(os.path.exists(os.path.join(tmp, "report.md")))
+      self.assertTrue(os.path.exists(os.path.join(tmp, "report.json")))
+      with open(stale_log, encoding="utf-8") as f:
+        self.assertEqual(f.read(), "\ufffd\ufffdhello\n")
 
   def test_load_bundles_from_directory(self):
     """Tests loading *.metrics.json files in sorted order from a directory."""

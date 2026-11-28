@@ -46,11 +46,19 @@ per dispatch and for the whole workload:
   DMA transfers).
 
 The `coralnpu_workload_report` Bazel macro (`metrics/tools/defs.bzl`)
-compiles a workload with its bundles, runs it on MPACT with the statistics,
-and writes the report to the test outputs. For example:
+compiles a workload once via `coralnpu_bytecode_module` (supporting
+`highmem = True` for 1024 KiB ITCM/DTCM builds), delegates execution to the
+generic `coralnpu_metrics_gate` macro (which runs any executable `runner_tool`
+under `workload_report.py --runner` with per-simulator `stats_collect`,
+defaulting to `"stack,inst,mem"`), and writes `report.md`, `report.json`,
+`runner_<sim>.log`, and (when baselined and changed) `diff.md` to test outputs.
+The curated seven-kernel micro-benchmark suite under `metrics/tests/report/`
+(`mlp_f32`, `matmul_bf16`, `matmul_i8`, `matmul_i16`, `conv2d_i8`,
+`vecmat_bf16`, and `softmax_f32`) runs on both MPACT (`stack,inst,mem`) and
+Verilator (`""`) with signed dyadic splat output validation:
 
 ```shell
-bazel test --config=dev //metrics/tests/report:mlp_f32
+bazel test --config=dev //metrics/tests/report:ci
 cat bazel-testlogs/metrics/tests/report/mlp_f32/test.outputs/report.md
 ```
 
@@ -121,11 +129,12 @@ Keep these limits in mind:
 
 ## Presubmit baseline checks
 
-A `coralnpu_workload_report` target can opt in to zero-tolerance regression
-ratcheting by setting `baseline = "<name>.baseline.json"` (a package-local
-filename storing a compact `coralnpu.baseline.v1` JSON snapshot). During
-`bazel test`, `workload_report.py` checks the merged report against the
-checked-in baseline via `metrics/tools/baseline.py`:
+A `coralnpu_workload_report` (or `coralnpu_metrics_gate`) target can opt in to
+zero-tolerance regression ratcheting by setting `baseline =
+"<name>.baseline.json"` (a package-local filename storing a compact
+`coralnpu.baseline.v1` JSON snapshot). During `bazel test`, `workload_report.py`
+checks the merged report against the checked-in baseline via
+`metrics/tools/baseline.py`:
 
 - Regressions in memory footprint, cycle/instruction counts, DDR read/write
   bytes (`mem_traffic.ddr`), or Zvt lowering, and structural changes (target

@@ -11,7 +11,8 @@
     "num_vector_registers": 32
   },
   "simulators": [
-    "mpact"
+    "mpact",
+    "verilator"
   ],
   "dispatches": [
     {
@@ -69,6 +70,19 @@
           "memory": {
             "heap_used": 4144,
             "stack_peak": 140
+          }
+        },
+        "verilator": {
+          "runs": 1,
+          "cycles": {
+            "total": 3620,
+            "kernel": 3238
+          },
+          "instret": {
+            "kernel": 767
+          },
+          "memory": {
+            "heap_used": 4144
           }
         }
       }
@@ -128,6 +142,19 @@
           "memory": {
             "heap_used": 4144,
             "stack_peak": 528
+          }
+        },
+        "verilator": {
+          "runs": 1,
+          "cycles": {
+            "total": 4619,
+            "kernel": 4236
+          },
+          "instret": {
+            "kernel": 804
+          },
+          "memory": {
+            "heap_used": 4144
           }
         }
       }

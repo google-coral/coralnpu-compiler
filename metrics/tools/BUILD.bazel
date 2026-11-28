@@ -62,8 +62,8 @@ py_library(
     ],
 )
 
-# Runs a module with the runtime stats and writes its report; the test of
-# coralnpu_workload_report (defs.bzl).
+# Runs a workload runner with runtime stats and writes its report; used by
+# coralnpu_metrics_gate and coralnpu_workload_report (defs.bzl).
 py_binary(
     name = "workload_report",
     srcs = ["workload_report.py"],

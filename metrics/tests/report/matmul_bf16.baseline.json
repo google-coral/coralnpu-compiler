@@ -1,0 +1,91 @@
+{
+  "schema": "coralnpu.baseline.v1",
+  "target": {
+    "triple": "riscv32-unknown-unknown-eabi-elf",
+    "abi": "ilp32",
+    "vlen": 128,
+    "float": true,
+    "zvt": true,
+    "itcm_kb": 8,
+    "dtcm_kb": 32,
+    "num_vector_registers": 32
+  },
+  "simulators": [
+    "mpact",
+    "verilator"
+  ],
+  "dispatches": [
+    {
+      "executable": "main_dispatch_0",
+      "name": "main_dispatch_0_matmul_16x64x64_bf16xbf16xf32",
+      "itcm_used": 2736,
+      "data_used": 272,
+      "tile_grid": {
+        "op": "linalg.matmul",
+        "loops": [
+          16,
+          64,
+          64
+        ],
+        "workgroup": [
+          16,
+          64,
+          64
+        ],
+        "dtcm": [
+          16,
+          64,
+          64
+        ],
+        "vector": [
+          16,
+          64,
+          1
+        ],
+        "zvt_grid": [
+          1,
+          4
+        ]
+      },
+      "zvt": {
+        "candidate": true,
+        "lowered": true
+      },
+      "runs": {
+        "mpact": {
+          "runs": 1,
+          "cycles": {
+            "total": 1415,
+            "kernel": 1122
+          },
+          "instret": {
+            "kernel": 1113
+          },
+          "mem_traffic": {
+            "ddr": {
+              "read_bytes": 10240,
+              "write_bytes": 2048
+            }
+          },
+          "memory": {
+            "heap_used": 24,
+            "stack_peak": 136
+          }
+        },
+        "verilator": {
+          "runs": 1,
+          "cycles": {
+            "total": 3606,
+            "kernel": 3226
+          },
+          "instret": {
+            "kernel": 1113
+          },
+          "memory": {
+            "heap_used": 24
+          }
+        }
+      }
+    }
+  ]
+}

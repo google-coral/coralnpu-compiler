@@ -14,12 +14,18 @@
 
 """Custom Bazel macro for compiling CoralNPU bytecode modules with sandbox setup."""
 
+_HIGHMEM_LINKER_LABELS = (
+    Label("//crt:coralnpu_tcm_highmem_ld"),
+    Label("//crt:coralnpu_tcm_highmem.ld"),
+)
+
 def coralnpu_bytecode_module(
         name,
         src,
         flags,
         module_name = None,
         metrics_name = None,
+        highmem = False,
         compile_tool = "@iree_core//tools:iree-compile",
         coralnpu_linker_tool = "@rv32_toolchain//:bin/riscv32-unknown-elf-ld",
         deps = [],
@@ -41,6 +47,10 @@ def coralnpu_bytecode_module(
         bundles of the CoralNPU executables of the module, one JSON object
         after the other (--coralnpu-dump-metrics-format=json, see
         metrics/README.md).
+      highmem: Whether to compile with the 1024 KiB ITCM/DTCM high-memory
+        linker script (`//crt:coralnpu_tcm_highmem_ld`),
+        `--coralnpu-dtcm-size-kb=1024`, and
+        `--iree-scheduling-optimize-bindings=false`.
       compile_tool: The compiler tool target.
       coralnpu_linker_tool: The linker tool target.
       deps: Additional source files needed for compilation.
@@ -53,7 +63,15 @@ def coralnpu_bytecode_module(
 
     out_files = [module_name]
 
-    actual_flags = list(flags) + [
+    highmem_flags = [
+        "--coralnpu-dtcm-size-kb=1024",
+        "--coralnpu-linker-script-path=$(execpath //crt:coralnpu_tcm_highmem_ld)",
+        # Bind only used ranges; the runtime copies writable bindings per dispatch.
+        "--iree-scheduling-optimize-bindings=false",
+    ] if highmem else []
+
+    # Prepend highmem flags so caller-supplied flags can override them if needed.
+    actual_flags = highmem_flags + list(flags) + [
         "--output-format=vm-bytecode",
         "--mlir-print-op-on-diagnostic=false",
         # Disable threading; bazel assumes jobs are single threaded.
@@ -88,6 +106,17 @@ def coralnpu_bytecode_module(
     if "target=coralnpu" not in all_tags:
         all_tags.append("target=coralnpu")
 
+    # Deduplicate both the expand_template rule label and its output-file label
+    # canonically so callers passing either spelling in `deps` do not collide.
+    # Return `deps` directly when `highmem` is False so `select(...)` works.
+    extra_deps = (
+        ["//crt:coralnpu_tcm_highmem_ld"] + [
+            dep
+            for dep in deps
+            if native.package_relative_label(dep) not in _HIGHMEM_LINKER_LABELS
+        ] if highmem else deps
+    )
+
     native.genrule(
         name = name,
         srcs = [
@@ -97,7 +126,7 @@ def coralnpu_bytecode_module(
             "//crt:libcoralnpu_iree",
             "@rv32_toolchain//:bin/riscv32-unknown-elf-ld",
             "@rv32_toolchain//:all_files",
-        ] + deps,
+        ] + extra_deps,
         outs = out_files,
         cmd = cmd,
         tools = [compile_tool, coralnpu_linker_tool],
