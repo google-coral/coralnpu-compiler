@@ -1,0 +1,14 @@
+# PyTorch frontend additions for the CoralNPU AOT examples.
+#
+# Install after the repository base requirements:
+#   pip install -r requirements_lock.txt
+#   pip install -r examples/torch_requirements.txt
+#
+# `jax`, `jaxlib`, `numpy`, and `ml_dtypes` come from the base requirements.
+--extra-index-url https://download.pytorch.org/whl/cpu
+huggingface-hub
+nanobind
+safetensors
+tokenizers
+torch
+torchax @ https://github.com/google/torchax/archive/a83f8ca04fb7da6b23c77de6e1b0d44a238c1fa8.tar.gz
