@@ -144,6 +144,14 @@ pip.parse(
 )
 use_repo(pip, "pip_deps")
 
+# Separate PyTorch frontend dependencies for the Qwen example.
+pip.parse(
+    hub_name = "pip_deps_torch",
+    python_version = "3.13",
+    requirements_lock = "//:examples/torch_requirements_lock.txt",
+)
+use_repo(pip, "pip_deps_torch")
+
 # --- For LSP integration with clangd ---
 
 # Hedron's Compile Commands Extractor for Bazel
