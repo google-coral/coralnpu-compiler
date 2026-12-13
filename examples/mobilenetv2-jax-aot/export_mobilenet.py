@@ -13,59 +13,22 @@
 # limitations under the License.
 
 import os
-# Set backend before importing keras
+
 os.environ["KERAS_BACKEND"] = "jax"
 
+# Import examples.utils before keras so HOME = TEST_TMPDIR precedes Keras init.
+from examples import utils
 import keras
-import jax
-import jax.numpy as jnp
-import time
 
 
 def main():
-  # Make sure we use JAX backend.
-  assert keras.backend.backend() == "jax", "Keras backend must be JAX"
-
-  print("Loading MobileNetV2...")
-  # We use ImageNet weights.
+  args = utils.parse_export_args()
   model = keras.applications.MobileNetV2(weights="imagenet")
-  print("Model loaded.")
-
-  # We need to extract the variables (parameters) and the forward pass function.
-  # Keras models in JAX backend are JAX-traceable.
-  # We can just JIT the model call.
-  # Note: Keras models might have state updates (e.g. batch norm moving averages)
-  # if training=True, but for inference we use training=False (default).
-
-  @jax.jit
-  def predict(x):
-    return model(x)
-
-  # MobileNetV2 input shape is typically (batch, 224, 224, 3)
-  dummy_input = jnp.zeros((1, 224, 224, 3), dtype=jnp.float32)
-
-  # Warmup/trace
-  print("Tracing model...")
-  _ = predict(dummy_input)
-  print("Model traced.")
-
-  print("Lowering to StableHLO...")
-  t0 = time.time()
-  lowered = predict.lower(dummy_input)
-  stablehlo_ir = lowered.compiler_ir(dialect="stablehlo")
-  print(f"Lowered in {time.time() - t0:.2f}s")
-
-  workspace_dir = os.environ.get("BUILD_WORKSPACE_DIRECTORY")
-  if workspace_dir:
-    output_dir = os.path.join(workspace_dir, "examples", "mobilenetv2-jax-aot")
-  else:
-    output_dir = os.path.dirname(os.path.abspath(__file__))
-
-  output_path = os.path.join(output_dir, "mobilenet_v2.mlir")
-  print(f"Writing MLIR to {output_path}...")
-  with open(output_path, "w") as f:
-    f.write(str(stablehlo_ir))
-  print("Done.")
+  utils.export_stablehlo(
+      lambda x: model(x, training=False),
+      input_shape=(1, 224, 224, 3),
+      output_path=args.output,
+  )
 
 
 if __name__ == "__main__":

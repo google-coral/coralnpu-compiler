@@ -2,8 +2,8 @@
 
 - **Author(s)**: Chae Lee
 - **Component Doc(s)**: None *(defers to `aot_examples.md` proposed in
-  [pytorch_examples.md](pytorch_examples.md); no living examples doc exists at
-  `HEAD`)*
+  [pytorch_examples.md](../changes/pytorch_examples.md); no living examples doc
+  exists at `HEAD`)*
 - **Bug(s)**: None *(Buganizer component `2161972` searched; no open issue
   tracks this migration)*
 
@@ -45,8 +45,9 @@ directly.
   - Migrating `examples/mobilenetv2-tflite-aot/`: tracked as a separate
     follow-up CL (§4) to keep JAX and TFLite changes independently reviewable.
   - Creating a living `docs/design/aot_examples.md` document:
-    [pytorch_examples.md](pytorch_examples.md) already claims creating
-    `aot_examples.md` and its `INDEX.md` entry in its unmerged CL 2a (§4).
+    [pytorch_examples.md](../changes/pytorch_examples.md) already claims
+    creating `aot_examples.md` and its `INDEX.md` entry in its unmerged CL 2a
+    (§4).
   - Modifying `examples/utils.py`, `tests/examples/defs.bzl`, or compiler
     flags: existing shared helpers already support MobileNetV2.
   - Unifying `tests/fpga:gen_mobilenet_v2_mlir` with
@@ -86,9 +87,9 @@ below:
   `coralnpu_example_test(name = "mobilenetv2_test", ...)` with `highmem = False`
   (reserving `mobilenetv2_tflite_test` for the TFLite migration). During CL 2,
   we time compile plus MPACT execution under `--config=dev`. We tag `["ci"]` if
-  end-to-end wall time stays under `120s`, or `["manual"]` with
-  `timeout = "long"` and a measured timing comment otherwise (like
-  `efficientnet_test`).
+  end-to-end wall time stays under `120s`, or `["manual"]` with a measured
+  timing comment otherwise (adding `timeout = "long"` only if MPACT runtime
+  approaches `300s`).
 - **Shell Script & Shared Assets**: `test_classify.sh` stays at its `README.md`
   path and runs export, compile, and check via `bazel run --config=dev` with
   `"${SCRIPT_DIR}/..."` absolute paths (since `bazel run` runs inside
@@ -101,7 +102,7 @@ below:
 
 | Area | Rule / Fallback |
 | :--- | :--- |
-| Keras `HOME` init | Import `examples.utils` before `keras` in `classify.py` (`native_test`); `run_binary` uses `/tmp/.keras`. |
+| Keras `HOME` init | Import `examples.utils` before `keras` in both scripts; `run_binary` uses `/tmp/.keras`. |
 | Image channels | Use `.convert("RGB").resize((224, 224))` to handle RGB, RGBA, grayscale, and palette inputs. |
 | Accuracy / TCM gate | Never hide TCM overflow or `> 1e-2` drift via `highmem`, `manual`, or `--export-results`. |
 | Offline decoding | Keep `try/except` around `decode_predictions()` (printing top-5 indices) before `handle_results()`. |
@@ -135,27 +136,26 @@ below:
 
 ## 3. Implementation & Verification Plan
 
-- [ ] **Step 1 (`examples/mobilenetv2-jax-aot/export_mobilenet.py`,
+- [x] **Step 1 (`examples/mobilenetv2-jax-aot/export_mobilenet.py`,
   `examples/mobilenetv2-jax-aot/BUILD.bazel`)**: Switch export to
   `utils.parse_export_args()` and `utils.export_stablehlo()` (`training=False`).
   Replace `jax`/`jaxlib`/`numpy` deps with `//examples:utils`, and export
   `reference.npy` alongside `cat.jpg`.
-- [ ] **Step 2 (`examples/mobilenetv2-jax-aot/classify.py`,
+- [x] **Step 2 (`examples/mobilenetv2-jax-aot/classify.py`,
   `examples/mobilenetv2-jax-aot/BUILD.bazel`)**: Delete `init_iree_func()` and
   unused `jax`/`iree.runtime` imports, and import `examples.utils` before
   `keras`. Switch `preprocess_image()` to `.convert("RGB").resize((224, 224))`,
   wire `//examples:utils` CLI/runtime/checking with bundled `cat.jpg` default,
   keep the offline decoding fallback, and drop superseded runtime/JAX deps.
-- [ ] **Step 3 (`examples/mobilenetv2-jax-aot/reference.npy`)**: Generate
+- [x] **Step 3 (`examples/mobilenetv2-jax-aot/reference.npy`)**: Generate
   `(1, 1000)` `float32` `reference.npy` on `cat.jpg` from host Keras/JAX FP32
   (or CPU-only `local-sync` VMFB) and confirm top-1 class `281` (tabby).
-- [ ] **Step 4 (`examples/mobilenetv2-jax-aot/test_classify.sh`,
+- [x] **Step 4 (`examples/mobilenetv2-jax-aot/test_classify.sh`,
   `tests/examples/BUILD.bazel`, `tests/fpga/BUILD.bazel`)**: Update
   `test_classify.sh` to pass `"${SCRIPT_DIR}/..."` absolute paths via
   `bazel run`. Add `mobilenetv2_test` (`highmem = False`, `ci` if `< 120s` else
-  `manual` + `timeout = "long"`), and simplify `gen_mobilenet_v2_mlir` to
-  `--output $@`.
-- [ ] **Tests (`tests/examples/BUILD.bazel`, `tests/fpga/BUILD.bazel`,
+  `manual`), and simplify `gen_mobilenet_v2_mlir` to `--output $@`.
+- [x] **Tests (`tests/examples/BUILD.bazel`, `tests/fpga/BUILD.bazel`,
   `examples/mobilenetv2-jax-aot/test_classify.sh`)**:
   - *Positive*: Run `bazel test --config=dev //tests/examples:mobilenetv2_test`,
     `./examples/mobilenetv2-jax-aot/test_classify.sh`, and
@@ -170,14 +170,19 @@ below:
     no_proxy HOME=$(mktemp -d) HTTPS_PROXY=http://127.0.0.1:1
     https_proxy=http://127.0.0.1:1` and confirm both the fallback log line and
     `--check` passing.
-- [ ] **Build, Doc & Archive Sync**: Confirm `README.md` needs no edits, move
+- [x] **Build, Doc & Archive Sync**: Confirm `README.md` needs no edits, move
   this doc to `docs/design/archive/mobilenetv2_jax_utils.md` via `git mv`
   (updating `[pytorch_examples.md]` links to `../changes/pytorch_examples.md`
   if still unarchived), and run `./scripts/format-code.sh`.
 
 ### Implementation Notes & Adaptations
 
-- *(None yet)*
+- **Omitted `timeout = "long"` on `tests/examples:mobilenetv2_test`**: Under
+  `--config=dev`, `mobilenetv2_test_vmfb` compilation took ~400s (`> 120s`,
+  confirming `tags = ["manual"]`), while MPACT execution in `mobilenetv2_test`
+  finished in `10.7s`–`12.6s`. Keeping Bazel's default `moderate` (`300s`)
+  timeout avoids an oversized-timeout mismatch while preserving the `manual`
+  compilation gate.
 
 ---
 

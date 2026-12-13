@@ -17,13 +17,12 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 cd "${SCRIPT_DIR}"
 
 main() {
   echo "=== Phase 1: Generating StableHLO MLIR ==="
-  # bazel run sets BUILD_WORKSPACE_DIRECTORY, so it will write to source tree
-  bazel run --config=dev //examples/mobilenetv2-jax-aot:export_mobilenet
+  bazel run --config=dev //examples/mobilenetv2-jax-aot:export_mobilenet -- \
+    --output "${SCRIPT_DIR}/mobilenet_v2.mlir"
 
   echo
   echo "=== Phase 2: Compiling to VMFB ==="
@@ -37,12 +36,10 @@ main() {
     -o "${SCRIPT_DIR}/mobilenet_v2.vmfb"
 
   echo
-  echo "=== Phase 3: Build classify ==="
-  bazel build --config=dev //examples/mobilenetv2-jax-aot:classify
-
-  echo
-  echo "=== Phase 4: Running classification ==="
-  "${ROOT_DIR}/bazel-bin/examples/mobilenetv2-jax-aot/classify" "${SCRIPT_DIR}/cat.jpg"
+  echo "=== Phase 3: Running MobileNetV2 classification ==="
+  bazel run --config=dev //examples/mobilenetv2-jax-aot:classify -- \
+    --vmfb "${SCRIPT_DIR}/mobilenet_v2.vmfb" \
+    --check "${SCRIPT_DIR}/reference.npy"
 
   echo
   echo "=== DONE ==="

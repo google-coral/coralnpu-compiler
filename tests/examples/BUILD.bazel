@@ -99,6 +99,15 @@ coralnpu_example_test(
 )
 
 coralnpu_example_test(
+    name = "mobilenetv2_test",
+    export_tool = "//examples/mobilenetv2-jax-aot:export_mobilenet",
+    reference = "//examples/mobilenetv2-jax-aot:reference.npy",
+    runner_tool = "//examples/mobilenetv2-jax-aot:classify",
+    # Compilation (~400s under --config=dev) takes too long for CI.
+    tags = ["manual"],
+)
+
+coralnpu_example_test(
     name = "efficientnet_test",
     timeout = "long",
     export_tool = "//examples/efficientnet-jax-aot:export_efficientnet",

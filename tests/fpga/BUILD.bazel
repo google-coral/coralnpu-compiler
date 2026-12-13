@@ -98,13 +98,7 @@ test_suite(
 genrule(
     name = "gen_mobilenet_v2_mlir",
     outs = ["mobilenet_v2.mlir"],
-    cmd = """
-        TMPDIR=$$(mktemp -d)
-        mkdir -p $$TMPDIR/examples/mobilenetv2-jax-aot
-        BUILD_WORKSPACE_DIRECTORY=$$TMPDIR $(execpath //examples/mobilenetv2-jax-aot:export_mobilenet)
-        cp $$TMPDIR/examples/mobilenetv2-jax-aot/mobilenet_v2.mlir $@
-        rm -rf $$TMPDIR
-    """,
+    cmd = "$(execpath //examples/mobilenetv2-jax-aot:export_mobilenet) --output $@",
     tags = [
         "local",  # Allow reading cached Keras weights in ~/.keras
         "manual",
