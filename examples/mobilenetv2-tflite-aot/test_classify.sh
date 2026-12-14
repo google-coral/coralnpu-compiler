@@ -17,12 +17,12 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 cd "${SCRIPT_DIR}"
 
 main() {
   echo "=== Phase 1: Downloading MobileNetV2 TFLite and converting to TOSA MLIR ==="
-  bazel run --config=dev //examples/mobilenetv2-tflite-aot:download_and_convert
+  bazel run --config=dev //examples/mobilenetv2-tflite-aot:download_and_convert -- \
+    --output "${SCRIPT_DIR}/mobilenet_v2.mlir"
 
   echo
   echo "=== Phase 2: Compiling to VMFB ==="
@@ -36,13 +36,10 @@ main() {
     -o "${SCRIPT_DIR}/mobilenet_v2.vmfb"
 
   echo
-  echo "=== Phase 3: Build classify ==="
-  bazel build --config=dev //examples/mobilenetv2-tflite-aot:classify
-
-  echo
-  echo "=== Phase 4: Running classification ==="
-  "${ROOT_DIR}/bazel-bin/examples/mobilenetv2-tflite-aot/classify" \
-    "${ROOT_DIR}/examples/mobilenetv2-jax-aot/cat.jpg"
+  echo "=== Phase 3: Running classification ==="
+  bazel run --config=dev //examples/mobilenetv2-tflite-aot:classify -- \
+    --vmfb "${SCRIPT_DIR}/mobilenet_v2.vmfb" \
+    --check "${SCRIPT_DIR}/reference.npy"
 
   echo
   echo "=== DONE ==="

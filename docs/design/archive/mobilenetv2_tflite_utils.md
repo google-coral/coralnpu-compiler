@@ -1,8 +1,9 @@
 # Migrate `examples/mobilenetv2-tflite-aot` to `//examples:utils`
 
 - **Author(s)**: Chae Lee
-- **Component Doc(s)**: None *(see [pytorch_examples.md](pytorch_examples.md)
-  for the planned `aot_examples.md`)*
+- **Component Doc(s)**: None *(see
+  [pytorch_examples.md](../changes/pytorch_examples.md) for the planned
+  `aot_examples.md`)*
 - **Bug(s)**: None
 
 ---
@@ -52,7 +53,7 @@ independent host-FP32 `reference.npy`.
   - Migrating `examples/yolo-tflite-aot/` from textual TOSA to bytecode —
     separate model outside MobileNetV2 scope; tracked in Section 4.
   - Updating `docs/design/aot_examples.md` — that living component doc is owned
-    by the unmerged [pytorch_examples.md](pytorch_examples.md) CL.
+    by the unmerged [pytorch_examples.md](../changes/pytorch_examples.md) CL.
 
 ---
 
@@ -90,10 +91,10 @@ top-5 ImageNet predictions, then passes the full `(1, 1001)` tensor to
 - **Build & Shell Wrapper (`BUILD.bazel`, `test_classify.sh`)**: Keep targets
   `download_and_convert` and `classify`. Add the Apache-2.0 package license,
   export `reference.npy`, and wire `//examples:utils` on both targets. On
-  `classify`, drop only the direct IREE `runtime` dep while keeping direct
-  `jax` and `jaxlib` deps explicit for `KERAS_BACKEND="jax"`. Update
-  `test_classify.sh` to drive all phases via `bazel run --config=dev` with
-  `"${SCRIPT_DIR}/..."` paths, removing unused `ROOT_DIR`.
+  `classify`, drop the direct IREE `runtime`, `jax`, and `jaxlib` deps by using
+  `KERAS_BACKEND="numpy"` for `decode_predictions()`. Update `test_classify.sh`
+  to drive all phases via `bazel run --config=dev` with `"${SCRIPT_DIR}/..."`
+  paths, removing unused `ROOT_DIR`.
 - **Host Reference & Bazel Test (`reference.npy`,
   `tests/examples/BUILD.bazel`)**: Compile exported bytecode to a CPU-only VMFB
   (`local`/`llvm-cpu`/`host`, omitting `coralnpu`) in `./agent-temp/`. Run
@@ -109,7 +110,7 @@ top-5 ImageNet predictions, then passes the full `(1, 1001)` tensor to
 | Aspect | Invariant or Fallback Rule |
 | :-- | :-- |
 | VM module name | `module_name="module"` (TOSA emits `module.main`, not `jit_predict.main`). |
-| Keras init | Set `KERAS_BACKEND="jax"` and import `examples.utils` before `keras`. |
+| Keras init | Set `KERAS_BACKEND="numpy"` and import `examples.utils` before `keras`. |
 | Runfiles image | Anchor `../mobilenetv2-jax-aot/cat.jpg` to `__file__` with `data` dep. |
 | Offline labels | Catch `except Exception` around `decode_predictions()`, print top-5 `probs[0]`. |
 | Archive guard | Verify `member.isfile()` and exact basename; raise if missing. |
@@ -140,25 +141,25 @@ top-5 ImageNet predictions, then passes the full `(1, 1001)` tensor to
 
 ## 3. Implementation & Verification Plan
 
-- [ ] **Step 1 (`examples/mobilenetv2-tflite-aot/download_and_convert.py`)**:
+- [x] **Step 1 (`examples/mobilenetv2-tflite-aot/download_and_convert.py`)**:
   Adopt `utils.parse_export_args()`, streaming download (`timeout >= 60s`) and
   safe tar extraction in `TemporaryDirectory()`, and `Bytecode` export.
-- [ ] **Step 2 (`examples/mobilenetv2-tflite-aot/classify.py`)**: Import
+- [x] **Step 2 (`examples/mobilenetv2-tflite-aot/classify.py`)**: Import
   `examples.utils` before `keras`, remove `init_iree_func()`, migrate to
   `examples.utils` helpers (`module_name="module"`), fix the off-by-1 `probs`
   slice, and check raw `output_np`.
-- [ ] **Step 3 (`examples/mobilenetv2-tflite-aot/BUILD.bazel`,
+- [x] **Step 3 (`examples/mobilenetv2-tflite-aot/BUILD.bazel`,
   `test_classify.sh`)**: Add `licenses`, `exports_files`, `//examples:utils` on
-  both targets, and `cat.jpg` data on `classify` (dropping only direct
-  `runtime`, keeping `jax`/`jaxlib`); rewrite `test_classify.sh` via `bazel run
-  --config=dev` with `--output`, `--vmfb`, and `--check`.
-- [ ] **Step 4 (`examples/mobilenetv2-tflite-aot/reference.npy`,
+  both targets, and `cat.jpg` data on `classify` (dropping direct `runtime`,
+  `jax`, and `jaxlib` via `KERAS_BACKEND="numpy"`); rewrite `test_classify.sh`
+  via `bazel run --config=dev` with `--output`, `--vmfb`, and `--check`.
+- [x] **Step 4 (`examples/mobilenetv2-tflite-aot/reference.npy`,
   `tests/examples/BUILD.bazel`)**: Generate `(1, 1001)` `float32`
   `reference.npy` via `classify --export-results` on a CPU-only VMFB in
   `./agent-temp/` with `CORALNPU_STATS_FORMAT=pretty` (0 NPU dispatches). Pass
   the softmax/cat gate, add `mobilenetv2_tflite_test`, and set `ci` vs.
   `manual` from measured timings.
-- [ ] **Tests (`tests/examples/BUILD.bazel`,
+- [x] **Tests (`tests/examples/BUILD.bazel`,
   `examples/mobilenetv2-tflite-aot/test_classify.sh`)**:
   - *Positive*: `bazel test --config=dev` on
     `//tests/examples:mobilenetv2_tflite_test` passes. Running
@@ -170,24 +171,30 @@ top-5 ImageNet predictions, then passes the full `(1, 1001)` tensor to
     `env -u KERAS_HOME -u NO_PROXY -u no_proxy`, isolated `HOME`, and blocked
     proxy to confirm the offline fallback prints 0..999 indices (never prefix
     `bazel run` with `HOME=`).
-- [ ] **Build, Doc & Archive Sync**: Verify [`README.md`](../../../README.md)
+- [x] **Build, Doc & Archive Sync**: Verify [`README.md`](../../../README.md)
   matches `test_classify.sh`, remove any untracked `.mlir`/`.vmfb`/`.tflite`,
   `git mv` this doc to `docs/design/archive/mobilenetv2_tflite_utils.md`
   (updating links), and run `./scripts/format-code.sh`.
 
 ### Implementation Notes & Adaptations
 
-- *(None yet)*
+- Verified `mobilenet_v2_1.0_224.tflite` uses static batch `1`, so
+  `download_and_convert.py` calls public `tflite_flatbuffer_to_tosa_mlir()`
+  directly.
+- Measured `--config=dev` compile time of `~250s` (with `14.9s` MPACT runtime
+  under `coralnpu_metrics_gate` `stats_collect = "stack,inst,mem"` and
+  `highmem = False`), so `mobilenetv2_tflite_test` uses `tags = ["manual"]`
+  with Bazel's default `moderate` (`300s`) timeout.
 
 ---
 
 ## 4. Follow-Up Items (`Buganizer 2161972`)
 
-- [ ] **Split export-only utilities out of `//examples:utils`** (`Buganizer
-  2161972` | `P3` | `examples/utils.py`, `examples/BUILD.bazel`): Export
-  scripts pull IREE runtime and JAX transitively via `//examples:utils`;
-  splitting `//examples:export_utils` decouples TFLite exporters (keeping Keras
-  classifiers' `KERAS_BACKEND="jax"` dependency explicit).
+- [ ] **Split export/runtime helpers out of `//examples:utils`** (`Buganizer
+  2161972` | `P3` | `examples/utils.py`, `examples/BUILD.bazel`): TFLite
+  examples still pull JAX (and exporters pull IREE runtime) transitively via
+  `//examples:utils`; split JAX-only StableHLO export helpers into a separate
+  target.
 - [ ] **Migrate `examples/yolo-tflite-aot` to bytecode** (`Buganizer 2161972` |
   `P2` | `examples/yolo-tflite-aot/export_yolo.py`, `export_yolo_160.py`): Both
   YOLO TFLite exporters emit `Text` and should move to `Bytecode` to avoid

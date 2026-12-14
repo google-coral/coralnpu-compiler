@@ -14,12 +14,18 @@
 
 load("@rules_python//python:defs.bzl", "py_binary")
 
-package(default_visibility = ["//visibility:public"])
+package(
+    default_visibility = ["//visibility:public"],
+    licenses = ["notice"],  # Apache 2.0
+)
+
+exports_files(["reference.npy"])
 
 py_binary(
     name = "download_and_convert",
     srcs = ["download_and_convert.py"],
     deps = [
+        "//examples:utils",
         "@pip_deps//tosa_converter_for_tflite",
     ],
 )
@@ -27,10 +33,9 @@ py_binary(
 py_binary(
     name = "classify",
     srcs = ["classify.py"],
+    data = ["//examples/mobilenetv2-jax-aot:cat.jpg"],
     deps = [
-        "@iree_core//runtime/bindings/python:runtime",
-        "@pip_deps//jax",
-        "@pip_deps//jaxlib",
+        "//examples:utils",
         "@pip_deps//keras",
         "@pip_deps//numpy",
         "@pip_deps//pillow",

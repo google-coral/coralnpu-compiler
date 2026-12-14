@@ -108,6 +108,15 @@ coralnpu_example_test(
 )
 
 coralnpu_example_test(
+    name = "mobilenetv2_tflite_test",
+    export_tool = "//examples/mobilenetv2-tflite-aot:download_and_convert",
+    reference = "//examples/mobilenetv2-tflite-aot:reference.npy",
+    runner_tool = "//examples/mobilenetv2-tflite-aot:classify",
+    # Compilation (~250s under --config=dev) takes too long for CI.
+    tags = ["manual"],
+)
+
+coralnpu_example_test(
     name = "efficientnet_test",
     timeout = "long",
     export_tool = "//examples/efficientnet-jax-aot:export_efficientnet",

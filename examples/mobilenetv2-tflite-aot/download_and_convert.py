@@ -12,62 +12,59 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import io
 import os
+import shutil
 import tarfile
-import time
+import tempfile
 import urllib.request
+
 from tosa_converter_for_tflite import (
     TosaConverterOutputFormat,
     tflite_flatbuffer_to_tosa_mlir,
 )
+from examples import utils
 
-MODEL_URL = "https://storage.googleapis.com/download.tensorflow.org/models/tflite_11_05_08/mobilenet_v2_1.0_224.tgz"
+MODEL_URL = ("https://storage.googleapis.com/download.tensorflow.org/models/"
+             "tflite_11_05_08/mobilenet_v2_1.0_224.tgz")
+MODEL_FILENAME = "mobilenet_v2_1.0_224.tflite"
+DOWNLOAD_TIMEOUT_S = 120
 
 
 def main():
-  workspace_dir = os.environ.get("BUILD_WORKSPACE_DIRECTORY")
-  if workspace_dir:
-    output_dir = os.path.join(workspace_dir, "examples",
-                              "mobilenetv2-tflite-aot")
-  else:
-    output_dir = os.path.dirname(os.path.abspath(__file__))
-
+  args = utils.parse_export_args()
+  output_dir = os.path.dirname(os.path.abspath(args.output))
   os.makedirs(output_dir, exist_ok=True)
-  tflite_path = os.path.join(output_dir, "mobilenet_v2.tflite")
-  mlir_path = os.path.join(output_dir, "mobilenet_v2.mlir")
 
-  if not os.path.exists(tflite_path):
-    print(f"Downloading MobileNetV2 TFLite model archive from {MODEL_URL}...")
-    t0 = time.time()
+  with tempfile.TemporaryDirectory() as tmp_dir:
+    archive_path = os.path.join(tmp_dir, "mobilenet_v2_1.0_224.tgz")
+    tflite_path = os.path.join(tmp_dir, MODEL_FILENAME)
+
     req = urllib.request.Request(MODEL_URL,
                                  headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req) as resp:
-      tar_bytes = resp.read()
-    print(f"Downloaded in {time.time() - t0:.2f}s ({len(tar_bytes)} bytes)")
+    with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT_S) as resp:
+      with open(archive_path, "wb") as out_f:
+        shutil.copyfileobj(resp, out_f)
 
-    print(f"Extracting mobilenet_v2_1.0_224.tflite to {tflite_path}...")
-    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tar:
-      extracted = False
-      for member in tar.getmembers():
-        if member.name.endswith("mobilenet_v2_1.0_224.tflite"):
-          f = tar.extractfile(member)
-          with open(tflite_path, "wb") as out_f:
-            out_f.write(f.read())
+    extracted = False
+    with tarfile.open(archive_path, mode="r:gz") as tar:
+      for member in tar:
+        if member.isfile() and os.path.basename(member.name) == MODEL_FILENAME:
+          src = tar.extractfile(member)
+          if src is None:
+            continue
+          with src, open(tflite_path, "wb") as out_f:
+            shutil.copyfileobj(src, out_f)
           extracted = True
           break
-      if not extracted:
-        raise RuntimeError("mobilenet_v2_1.0_224.tflite not found in archive")
-    print("TFLite model extracted successfully.")
-  else:
-    print(f"Using existing TFLite model at {tflite_path}")
+    if not extracted:
+      raise RuntimeError(f"{MODEL_FILENAME} not found in archive")
 
-  print("Converting TFLite model to TOSA MLIR via tosa-converter-for-tflite...")
-  t0 = time.time()
-  tflite_flatbuffer_to_tosa_mlir(tflite_path, mlir_path,
-                                 TosaConverterOutputFormat.Text)
-  print(f"Converted to {mlir_path} in {time.time() - t0:.2f}s")
-  print("Done.")
+    tflite_flatbuffer_to_tosa_mlir(
+        tflite_path,
+        args.output,
+        TosaConverterOutputFormat.Bytecode,
+    )
+  print(f"Exported {args.output}")
 
 
 if __name__ == "__main__":

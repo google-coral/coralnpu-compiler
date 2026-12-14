@@ -130,8 +130,9 @@ provide full-graph MPACT regression coverage on top of the micro-benchmarks:
   renaming, or small CRT/codegen jitter (`<= +5%`) do not churn presubmit, while
   still catching `> 5%` whole-model cost regressions and strictly ratcheting
   `zvt.mac_rate` (`>=`) and (when `summary.work` is complete) CoralNPU-offloaded
-  `work.ops.macs` (`>=`). `manual` models (`efficientnet`, `yolo*`, `moonshine`)
-  and Verilator AOT targets remain report-only without baselines.
+  `work.ops.macs` (`>=`). `manual` models (`mobilenetv2_tflite`, `efficientnet`,
+  `yolo*`, `moonshine`) and Verilator AOT targets remain report-only without
+  baselines.
 - **Extending**: Pin any external asset URLs to commit SHAs, pass
   `baseline = "<name>.baseline.json"` to `coralnpu_example_test`, register
   `<name>_update_baseline` in `//tests/examples:update_baselines`, and bootstrap
