@@ -17,7 +17,7 @@
 // read, and the runner asserts the mismatch count is nonzero.
 //
 // This is what makes every other DMA result in the tree trustworthy. The MPACT
-// emulation completes a transfer synchronously inside the CTRL write, so only
+// emulation completes a transfer synchronously inside the CFG write, so only
 // the CRT's deferred-issue model (crt/coralnpu_dma.c) makes a missing wait
 // observable. If this test ever reports zero mismatches, deferred issue has
 // been switched off or compiled out.

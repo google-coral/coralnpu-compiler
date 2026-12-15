@@ -56,6 +56,20 @@ coralnpu_rv32_elf(
 )
 
 coralnpu_rv32_elf(
+    name = "dma_runtime_immediate_test_elf",
+    src = "dma_runtime_test.c",
+    hdrs = [
+        "dma_test_common.h",
+        "//crt:coralnpu_dma.h",
+    ],
+    copts = [
+        "-DCORALNPU_DMA_ISSUE_MODE=0",
+        "-DEXPECTED_DMA_BASE=0x00032000u",
+    ],
+    crt_archive = "//crt:libcoralnpu_crt_immediate",
+)
+
+coralnpu_rv32_elf(
     name = "dma_runtime_highmem_test_elf",
     src = "dma_runtime_test.c",
     hdrs = [
@@ -73,6 +87,18 @@ coralnpu_rv32_elf(
         "dma_test_common.h",
         "//crt:coralnpu_dma.h",
     ],
+    ldflags = ["--defsym=__dma_base=0x20001000"],
+)
+
+coralnpu_rv32_elf(
+    name = "dma_timeout_immediate_test_elf",
+    src = "dma_timeout_test.c",
+    hdrs = [
+        "dma_test_common.h",
+        "//crt:coralnpu_dma.h",
+    ],
+    copts = ["-DCORALNPU_DMA_ISSUE_MODE=0"],
+    crt_archive = "//crt:libcoralnpu_crt_immediate",
     ldflags = ["--defsym=__dma_base=0x20001000"],
 )
 
@@ -102,6 +128,24 @@ cc_test(
         "D11A0000",
     ],
     data = [":dma_runtime_test.elf"],
+    linkstatic = True,
+    tags = RUNNER_TAGS,
+    deps = RUNNER_DEPS,
+)
+
+# Exercises the CORALNPU_DMA_ISSUE_IMMEDIATE CRT and guest code path in CI.
+cc_test(
+    name = "dma_runtime_immediate_test",
+    srcs = [
+        "dma_sim_runner.cc",
+        "dma_test_common.h",
+    ],
+    args = [
+        "$(rootpath :dma_runtime_immediate_test.elf)",
+        "--expect",
+        "D11A0000",
+    ],
+    data = [":dma_runtime_immediate_test.elf"],
     linkstatic = True,
     tags = RUNNER_TAGS,
     deps = RUNNER_DEPS,
@@ -144,7 +188,7 @@ cc_test(
     deps = RUNNER_DEPS,
 )
 
-# Gathers a strided 2D tile row by row and exercises hardware de-interleave.
+# Exercises 2D strided gather/scatter and hardware de-interleave.
 cc_test(
     name = "dma_chain_test",
     srcs = [
@@ -182,8 +226,8 @@ cc_test(
     deps = RUNNER_DEPS,
 )
 
-# Overrides __dma_base to EXTMEM SRAM to test beat-scaled ETIMEOUT and retry
-# wait_done() without re-issuing CTRL.START.
+# Overrides __dma_base to EXTMEM SRAM to test beat-scaled ETIMEOUT, per-job
+# DEFERRED draining, DONE_COUNT completion tracking, and retry wait_done().
 cc_test(
     name = "dma_timeout_test",
     srcs = [
@@ -196,6 +240,25 @@ cc_test(
         "D11F0000",
     ],
     data = [":dma_timeout_test.elf"],
+    linkstatic = True,
+    tags = RUNNER_TAGS,
+    deps = RUNNER_DEPS,
+)
+
+# Exercises IMMEDIATE-mode ETIMEOUT, STATUS.BUSY EBUSY gating, and DONE_COUNT
+# wait tracking against fake SRAM registers.
+cc_test(
+    name = "dma_timeout_immediate_test",
+    srcs = [
+        "dma_sim_runner.cc",
+        "dma_test_common.h",
+    ],
+    args = [
+        "$(rootpath :dma_timeout_immediate_test.elf)",
+        "--expect",
+        "D11F0000",
+    ],
+    data = [":dma_timeout_immediate_test.elf"],
     linkstatic = True,
     tags = RUNNER_TAGS,
     deps = RUNNER_DEPS,

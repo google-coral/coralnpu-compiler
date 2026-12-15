@@ -4,47 +4,60 @@ Date: Thu, 19 Nov 2026 00:00:00 -0800
 Subject: [PATCH] [sim] Emulate core-local DmaCore in hw_sim
 
 Replace the legacy SoC DmaEngine descriptor-chain emulation at
-0x40050000 in DmaMemoryWrapper with core-local dma.DmaCore
-register-programmed emulation at 0x00032000 (default) and 0x00202000
-(highmem, matching CoreAxi with enableDma = true). Support memcopy tail
-masking, n_areas strided de-interleave, sticky align/cfg/xfer errors,
-invalid-offset (and sub-word/misaligned) access faults, and per-run
-CSR/layout reset matching DmaCsr.scala and CoreAxi.scala.
+0x40050000 in DmaMemoryWrapper with core-local dma.DmaCore emulation at
+0x00032000 (default) and 0x00202000 (highmem, matching CoreAxi with
+enableDma = true and shodan/hw/kelvin 2D COPY / 2D DE-INTERLEAVE RTL).
+Support the 0x00..0x3f control/status (DONE_COUNT, PASS_REM, ROW_REM)
+and W0..W7 descriptor window (both scalar and RVV accesses), 1D and 2D
+COPY and DE-INTERLEAVE with per-row tail-beat masking and PLANE_STRIDE,
+sticky align/cfg/xfer error gating, >= 0x40 (and sub-word/misaligned)
+access faults, and per-run CSR reset.
 ---
+ sim/hw_sim/mpact_simulator.cc | 630 ++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 544 insertions(+), 86 deletions(-)
+
 diff --git a/sim/hw_sim/mpact_simulator.cc b/sim/hw_sim/mpact_simulator.cc
-index 8954ba5..de2813a 100644
+index 8954ba5..33c0324 100644
 --- a/sim/hw_sim/mpact_simulator.cc
 +++ b/sim/hw_sim/mpact_simulator.cc
-@@ -52,26 +52,34 @@ const uint32_t kAddrMailbox = 0x401fc000;  // user-configurable
+@@ -52,26 +52,43 @@ const uint32_t kAddrMailbox = 0x401fc000;  // user-configurable
  // raises on ebreak.
  constexpr uint32_t kMcauseUsageFault = 25;
  
 -// DMA Controller Constants
 -constexpr uint32_t kDmaBase = 0x40050000;
 -constexpr uint32_t kDmaRegsSize = 0x14;  // 5 registers, 4 bytes each
+-
+-// Register Offsets
 +// DmaCore MMIO Constants (Parameters.scala, DmaCsr.scala)
 +constexpr uint32_t kDmaDefaultBase = 0x00032000;
 +constexpr uint32_t kDmaHighmemBase = 0x00202000;
 +constexpr uint32_t kDmaApertureSize = 0x00001000;
-+constexpr uint32_t kDmaRegsEnd = 0x20;
++constexpr uint32_t kDmaMapBytes = 0x40;
 +constexpr uint32_t kDmaBeatBytes = 16;
- 
- // Register Offsets
++constexpr uint32_t kDmaMaxChannels = kDmaBeatBytes;
++
++// Register Offsets (0x00..0x1f control/status; 0x20..0x3f W0..W7 window)
  constexpr uint32_t kDmaCtrlOffset = 0x00;
  constexpr uint32_t kDmaStatusOffset = 0x04;
 -constexpr uint32_t kDmaDescAddrOffset = 0x08;
 -constexpr uint32_t kDmaCurDescOffset = 0x0c;
 -constexpr uint32_t kDmaXferRemainOffset = 0x10;
-+constexpr uint32_t kDmaSrcAddrOffset = 0x08;
-+constexpr uint32_t kDmaDstAddrOffset = 0x0c;
-+constexpr uint32_t kDmaLenFlagsOffset = 0x10;
-+constexpr uint32_t kDmaXferCfgOffset = 0x14;
-+constexpr uint32_t kDmaAreaSizeOffset = 0x18;
-+constexpr uint32_t kDmaPassRemOffset = 0x1c;
++constexpr uint32_t kDmaDoneCountOffset = 0x08;
++constexpr uint32_t kDmaPassRemOffset = 0x0c;
++constexpr uint32_t kDmaRowRemOffset = 0x18;
++constexpr uint32_t kDmaSrcAddrOffset = 0x20;
++constexpr uint32_t kDmaDstAddrOffset = 0x24;
++constexpr uint32_t kDmaSrcStrideOffset = 0x28;
++constexpr uint32_t kDmaDstStrideOffset = 0x2c;
++constexpr uint32_t kDmaRowBytesOffset = 0x30;
++constexpr uint32_t kDmaRowsOffset = 0x34;
++constexpr uint32_t kDmaPlaneStrideOffset = 0x38;
++constexpr uint32_t kDmaCfgOffset = 0x3c;
  
  // Control Register Bits
  constexpr uint32_t kDmaCtrlEnable = 0x1;
- constexpr uint32_t kDmaCtrlStart = 0x2;
+-constexpr uint32_t kDmaCtrlStart = 0x2;
 -[[maybe_unused]] constexpr uint32_t kDmaCtrlAbort = 0x4;
 +constexpr uint32_t kDmaCtrlClearError = 0x8;
  
@@ -56,10 +69,14 @@ index 8954ba5..de2813a 100644
 +constexpr uint32_t kDmaStatusAlignError = 0x8;
 +constexpr uint32_t kDmaStatusCfgError = 0x10;
 +constexpr uint32_t kDmaStatusXferError = 0x20;
++
++// CFG (W7) Modes
++constexpr uint32_t kDmaModeDeinterleave = 1;
++constexpr uint32_t kDmaModeTranspose = 2;
  
  // The callbacks set with SetTraceCallback and SetMemoryAccessCallback.
  struct ObserverState {
-@@ -98,25 +106,64 @@ class DmaMemoryWrapper : public ::mpact::sim::util::MemoryInterface {
+@@ -98,25 +115,81 @@ class DmaMemoryWrapper : public ::mpact::sim::util::MemoryInterface {
  
    ~DmaMemoryWrapper() override = default;
  
@@ -77,11 +94,15 @@ index 8954ba5..de2813a 100644
 +    dma_align_err_ = false;
 +    dma_cfg_err_ = false;
 +    dma_xfer_err_ = false;
++    dma_done_count_ = 0;
 +    dma_src_addr_ = 0;
 +    dma_dst_addr_ = 0;
-+    dma_len_flags_ = 0;
-+    dma_xfer_cfg_ = 1;  // n_areas = 1 out of reset (DmaCsr.scala)
-+    dma_area_size_ = 0;
++    dma_src_stride_ = 0;
++    dma_dst_stride_ = 0;
++    dma_row_bytes_ = 0;
++    dma_rows_ = 0;
++    dma_plane_stride_ = 0;
++    dma_cfg_ = 0;
 +  }
 +
    void Load(uint64_t address, ::mpact::sim::generic::DataBuffer* db,
@@ -99,7 +120,7 @@ index 8954ba5..de2813a 100644
 +      if (rv_state_->branch()) return;
 +      if (OverlapsDmaAperture(address, size)) {
 +        if (!IsValidDmaCsrAccess(address, size)) {
-+          RaiseAccessFault(address, /*is_store=*/false);
++          RaiseAccessFault(FaultAddress(address, size), /*is_store=*/false);
 +          return;
 +        }
 +        HandleDmaRead(address, db);
@@ -125,7 +146,20 @@ index 8954ba5..de2813a 100644
 +      if (rv_state_->branch()) return;
 +      if (OverlapsDmaAperture(address, size)) {
 +        if (!IsValidDmaCsrAccess(address, size)) {
-+          RaiseAccessFault(address, /*is_store=*/true);
++          uint64_t base = DmaBase();
++          // On 128-bit TileLink, a word-aligned store straddling +0x40 commits
++          // in-bounds 32-bit lanes in [0x00, 0x40) before the +0x40 beat
++          // faults.
++          if (address >= base && address < base + kDmaMapBytes && size >= 4u &&
++              (size & 0x3u) == 0u && (address & 0x3u) == 0u) {
++            uint32_t offset = static_cast<uint32_t>(address - base);
++            size_t in_bounds_words = (kDmaMapBytes - offset) / 4u;
++            for (size_t w = 0; w < in_bounds_words; ++w) {
++              WriteReg32(offset + static_cast<uint32_t>(w * 4u),
++                         db->Get<uint32_t>(w));
++            }
++          }
++          RaiseAccessFault(FaultAddress(address, size), /*is_store=*/true);
 +          return;
 +        }
 +        HandleDmaWrite(address, db);
@@ -134,7 +168,37 @@ index 8954ba5..de2813a 100644
      }
      parent_->Store(address, db);
    }
-@@ -162,101 +209,224 @@ class DmaMemoryWrapper : public ::mpact::sim::util::MemoryInterface {
+@@ -127,6 +200,14 @@ class DmaMemoryWrapper : public ::mpact::sim::util::MemoryInterface {
+             ::mpact::sim::generic::Instruction* inst,
+             ::mpact::sim::generic::ReferenceCount* context) override {
+     ReportVector(address_db, mask_db, el_size, /*is_store=*/false);
++    if (observer_state_->core_running && !observer_state_->decoding) {
++      if (rv_state_->branch()) return;
++      if (el_size > 0 &&
++          AnyVectorElemOverlapsDma(address_db, mask_db, el_size)) {
++        HandleDmaVectorLoad(address_db, mask_db, el_size, db, inst, context);
++        return;
++      }
++    }
+     parent_->Load(address_db, mask_db, el_size, db, inst, context);
+   }
+ 
+@@ -134,6 +215,14 @@ class DmaMemoryWrapper : public ::mpact::sim::util::MemoryInterface {
+              ::mpact::sim::generic::DataBuffer* mask_db, int el_size,
+              ::mpact::sim::generic::DataBuffer* db) override {
+     ReportVector(address_db, mask_db, el_size, /*is_store=*/true);
++    if (observer_state_->core_running) {
++      if (rv_state_->branch()) return;
++      if (el_size > 0 &&
++          AnyVectorElemOverlapsDma(address_db, mask_db, el_size)) {
++        HandleDmaVectorStore(address_db, mask_db, el_size, db);
++        return;
++      }
++    }
+     parent_->Store(address_db, mask_db, el_size, db);
+   }
+ 
+@@ -162,101 +251,449 @@ class DmaMemoryWrapper : public ::mpact::sim::util::MemoryInterface {
      }
    }
  
@@ -143,8 +207,11 @@ index 8954ba5..de2813a 100644
 +  // Returns the active DmaCore MMIO base address.
 +  uint32_t DmaBase() const {
 +    return highmem_ ? kDmaHighmemBase : kDmaDefaultBase;
-+  }
-+
+   }
+ 
+-  void HandleDmaRead(uint64_t address, ::mpact::sim::generic::DataBuffer* db) {
+-    uint32_t offset = address - kDmaBase;
+-    uint32_t val = 0;
 +  // Returns true when [addr, addr + size) overlaps DmaCore's 4 KB aperture.
 +  bool OverlapsDmaAperture(uint64_t addr, size_t size) const {
 +    if (size == 0) return false;
@@ -152,14 +219,30 @@ index 8954ba5..de2813a 100644
 +    return addr < base + kDmaApertureSize && addr + size > base;
 +  }
 +
-+  // DmaCsr.scala sets d_error_reg := !addrValid outside offsets 0x00..0x1c;
-+  // MPACT also faults on sub-word or misaligned accesses (README §2.3).
++  // DmaCsr.scala accepts 32-bit-lane aligned reads and writes within
++  // [0x00, 0x40) (including 128-bit vector beats across W0..W7) and sets
++  // d_error_reg outside 0x00..0x3f or on sub-word Puts; MPACT also faults on
++  // sub-word loads and misaligned accesses.
 +  bool IsValidDmaCsrAccess(uint64_t addr, size_t size) const {
-+    if (size != 4) return false;
-+    uint64_t offset = addr - DmaBase();
-+    return offset < kDmaRegsEnd && (offset & 0x3u) == 0u;
-   }
- 
++    uint64_t base = DmaBase();
++    if (addr < base || size < 4u || (size & 0x3u) != 0u ||
++        (addr & 0x3u) != 0u) {
++      return false;
++    }
++    return (addr - base) + size <= kDmaMapBytes;
++  }
++
++  // Returns the faulting byte address for an invalid DmaCore CSR access.
++  uint64_t FaultAddress(uint64_t addr, size_t size) const {
++    uint64_t base = DmaBase();
++    if (addr < base) return addr;
++    if (size >= 4u && (size & 0x3u) == 0u && (addr & 0x3u) == 0u &&
++        addr < base + kDmaMapBytes && (addr - base) + size > kDmaMapBytes) {
++      return base + kDmaMapBytes;
++    }
++    return addr;
++  }
++
 +  // Raises a RISC-V load or store access fault on invalid DmaCore CSR access.
 +  void RaiseAccessFault(uint64_t address, bool is_store) {
 +    auto code = is_store ? ::mpact::sim::riscv::ExceptionCode::kStoreAccessFault
@@ -167,6 +250,104 @@ index 8954ba5..de2813a 100644
 +    uint64_t epc = rv_state_->pc_operand()->AsUint64(0);
 +    rv_state_->Trap(/*is_interrupt=*/false, /*trap_value=*/address,
 +                    static_cast<uint64_t>(code), epc, /*inst=*/nullptr);
++  }
++
++  // Returns true if any active element of a scatter/gather vector memory op
++  // overlaps DmaCore's aperture (supporting both unit-stride 1-address and
++  // multi-address spans per FlatDemandMemory).
++  bool AnyVectorElemOverlapsDma(::mpact::sim::generic::DataBuffer* address_db,
++                                ::mpact::sim::generic::DataBuffer* mask_db,
++                                int el_size) const {
++    auto addresses = address_db->Get<uint64_t>();
++    if (addresses.empty()) return false;
++    size_t count =
++        (mask_db != nullptr) ? mask_db->size<bool>() : addresses.size();
++    bool indexed = addresses.size() > 1;
++    size_t width = static_cast<size_t>(el_size);
++    for (size_t i = 0; i < count; ++i) {
++      if (mask_db != nullptr && !mask_db->Get<bool>(i)) continue;
++      uint64_t addr = indexed ? addresses[i] : addresses[0] + i * width;
++      if (OverlapsDmaAperture(addr, width)) return true;
++    }
++    return false;
++  }
++
++  // Services a vector scatter/gather or segmented load touching DmaCore.
++  void HandleDmaVectorLoad(::mpact::sim::generic::DataBuffer* address_db,
++                           ::mpact::sim::generic::DataBuffer* mask_db,
++                           int el_size, ::mpact::sim::generic::DataBuffer* db,
++                           ::mpact::sim::generic::Instruction* inst,
++                           ::mpact::sim::generic::ReferenceCount* context) {
++    auto addresses = address_db->Get<uint64_t>();
++    size_t count =
++        (mask_db != nullptr) ? mask_db->size<bool>() : addresses.size();
++    bool indexed = addresses.size() > 1;
++    size_t width = static_cast<size_t>(el_size);
++    ::mpact::sim::generic::DataBufferFactory db_factory;
++
++    for (size_t i = 0; i < count; ++i) {
++      if (mask_db != nullptr && !mask_db->Get<bool>(i)) continue;
++      uint64_t addr = indexed ? addresses[i] : addresses[0] + i * width;
++      if (OverlapsDmaAperture(addr, width)) {
++        if (!IsValidDmaCsrAccess(addr, width)) {
++          RaiseAccessFault(FaultAddress(addr, width), /*is_store=*/false);
++          return;
++        }
++        uint32_t offset = static_cast<uint32_t>(addr - DmaBase());
++        size_t words_per_elem = width / 4u;
++        for (size_t w = 0; w < words_per_elem; ++w) {
++          db->Set<uint32_t>(i * words_per_elem + w,
++                            ReadReg32(offset + static_cast<uint32_t>(w * 4u)));
++        }
++      } else {
++        auto* elem_db = db_factory.Allocate(width);
++        parent_->Load(addr, elem_db, /*inst=*/nullptr, /*context=*/nullptr);
++        for (size_t b = 0; b < width; ++b) {
++          db->Set<uint8_t>(i * width + b, elem_db->Get<uint8_t>(b));
++        }
++        elem_db->DecRef();
++      }
++    }
++    if (inst != nullptr) {
++      inst->Execute(context);
++    }
++  }
++
++  // Services a vector scatter/gather or segmented store touching DmaCore.
++  void HandleDmaVectorStore(::mpact::sim::generic::DataBuffer* address_db,
++                            ::mpact::sim::generic::DataBuffer* mask_db,
++                            int el_size,
++                            ::mpact::sim::generic::DataBuffer* db) {
++    auto addresses = address_db->Get<uint64_t>();
++    size_t count =
++        (mask_db != nullptr) ? mask_db->size<bool>() : addresses.size();
++    bool indexed = addresses.size() > 1;
++    size_t width = static_cast<size_t>(el_size);
++    ::mpact::sim::generic::DataBufferFactory db_factory;
++
++    for (size_t i = 0; i < count; ++i) {
++      if (mask_db != nullptr && !mask_db->Get<bool>(i)) continue;
++      uint64_t addr = indexed ? addresses[i] : addresses[0] + i * width;
++      if (OverlapsDmaAperture(addr, width)) {
++        if (!IsValidDmaCsrAccess(addr, width)) {
++          RaiseAccessFault(FaultAddress(addr, width), /*is_store=*/true);
++          return;
++        }
++        uint32_t offset = static_cast<uint32_t>(addr - DmaBase());
++        size_t words_per_elem = width / 4u;
++        for (size_t w = 0; w < words_per_elem; ++w) {
++          WriteReg32(offset + static_cast<uint32_t>(w * 4u),
++                     db->Get<uint32_t>(i * words_per_elem + w));
++        }
++      } else {
++        auto* elem_db = db_factory.Allocate(width);
++        for (size_t b = 0; b < width; ++b) {
++          elem_db->Set<uint8_t>(b, db->Get<uint8_t>(i * width + b));
++        }
++        parent_->Store(addr, elem_db);
++        elem_db->DecRef();
++      }
++    }
 +  }
 +
 +  // Matches CoreAxi.scala dmaRouteFn: ITCM, Core CSR, and DMA CSR return a
@@ -180,223 +361,328 @@ index 8954ba5..de2813a 100644
 +           (beat_addr >= dma_base && beat_addr < dma_base + kDmaApertureSize);
 +  }
 +
-+  // Services a validated 32-bit CSR read from DmaCore.
-   void HandleDmaRead(uint64_t address, ::mpact::sim::generic::DataBuffer* db) {
--    uint32_t offset = address - kDmaBase;
-+    uint32_t offset = static_cast<uint32_t>(address - DmaBase());
-     uint32_t val = 0;
-     switch (offset) {
-       case kDmaCtrlOffset:
--        val = dma_ctrl_;
-+        val = dma_enable_ ? kDmaCtrlEnable : 0u;
-         break;
--      case kDmaStatusOffset:
--        val = dma_status_;
++  // Reads one 32-bit lane at |offset| in [0x00, 0x40) (DmaCsr.scala readMap).
++  uint32_t ReadReg32(uint32_t offset) const {
++    switch (offset) {
++      case kDmaCtrlOffset:
++        return dma_enable_ ? kDmaCtrlEnable : 0u;
 +      case kDmaStatusOffset: {
++        // Transfers execute synchronously on CFG submit, so busy (bit 0) and
++        // reserved queue_full/queue_empty (bits 6..7) always read 0.
++        uint32_t val = 0u;
 +        bool error_any = dma_align_err_ || dma_cfg_err_ || dma_xfer_err_;
 +        if (dma_done_) val |= kDmaStatusDone;
 +        if (error_any) val |= kDmaStatusError;
 +        if (dma_align_err_) val |= kDmaStatusAlignError;
 +        if (dma_cfg_err_) val |= kDmaStatusCfgError;
 +        if (dma_xfer_err_) val |= kDmaStatusXferError;
-         break;
--      case kDmaDescAddrOffset:
--        val = dma_desc_addr_;
++        return val;
 +      }
-+      case kDmaSrcAddrOffset:
-+        val = dma_src_addr_;
-         break;
--      case kDmaCurDescOffset:
--        val = dma_cur_desc_;
-+      case kDmaDstAddrOffset:
-+        val = dma_dst_addr_;
-         break;
--      case kDmaXferRemainOffset:
--        val = dma_xfer_remain_;
-+      case kDmaLenFlagsOffset:
-+        val = dma_len_flags_;
-+        break;
-+      case kDmaXferCfgOffset:
-+        val = dma_xfer_cfg_;
-+        break;
-+      case kDmaAreaSizeOffset:
-+        val = dma_area_size_;
-+        break;
++      case kDmaDoneCountOffset:
++        return dma_done_count_;
 +      case kDmaPassRemOffset:
-+        val = 0u;
-         break;
-     }
--    if (db->size<uint8_t>() == 4) {
--      db->Set<uint32_t>(0, val);
--    }
-+    db->Set<uint32_t>(0, val);
-   }
- 
-+  // Services a validated 32-bit CSR write to DmaCore.
-   void HandleDmaWrite(uint64_t address, ::mpact::sim::generic::DataBuffer* db) {
--    uint32_t offset = address - kDmaBase;
--    uint32_t val = 0;
--    if (db->size<uint8_t>() == 4) {
--      val = db->Get<uint32_t>(0);
--    } else {
--      return;
--    }
-+    uint32_t offset = static_cast<uint32_t>(address - DmaBase());
-+    uint32_t val = db->Get<uint32_t>(0);
- 
++      case kDmaRowRemOffset:
++        // PASS_REM and ROW_REM both read 0 when idle (DmaFillEngine.scala).
++        return 0u;
++      case kDmaSrcAddrOffset:
++        return dma_src_addr_;
++      case kDmaDstAddrOffset:
++        return dma_dst_addr_;
++      case kDmaSrcStrideOffset:
++        return dma_src_stride_;
++      case kDmaDstStrideOffset:
++        return dma_dst_stride_;
++      case kDmaRowBytesOffset:
++        return dma_row_bytes_;
++      case kDmaRowsOffset:
++        return dma_rows_;
++      case kDmaPlaneStrideOffset:
++        return dma_plane_stride_;
++      case kDmaCfgOffset:
++        return dma_cfg_;
++      default:
++        // Reserved slots (0x10, 0x14, 0x1c) read 0 without faulting.
++        return 0u;
++    }
++  }
++
++  // Writes one 32-bit lane at |offset| in [0x00, 0x40); writing CFG (0x3c)
++  // evaluates submit after staging preceding lanes of the same beat.
++  void WriteReg32(uint32_t offset, uint32_t val) {
      switch (offset) {
--      case kDmaCtrlOffset:
--        dma_ctrl_ = val;
--        if ((dma_ctrl_ & (kDmaCtrlEnable | kDmaCtrlStart)) ==
--            (kDmaCtrlEnable | kDmaCtrlStart)) {
--          RunDma();
-+      case kDmaCtrlOffset: {
-+        dma_enable_ = (val & kDmaCtrlEnable) != 0;
-+        bool start_req = dma_enable_ && ((val & kDmaCtrlStart) != 0);
-+        if ((val & kDmaCtrlClearError) != 0) {
+       case kDmaCtrlOffset:
+-        val = dma_ctrl_;
++        dma_enable_ = (val & kDmaCtrlEnable) != 0u;
++        if ((val & kDmaCtrlClearError) != 0u) {
 +          dma_align_err_ = false;
 +          dma_cfg_err_ = false;
 +          dma_xfer_err_ = false;
 +        }
-+        if (start_req) {
-+          StartDma();
-         }
-         break;
--      case kDmaDescAddrOffset:
--        dma_desc_addr_ = val;
-+      }
++        break;
 +      case kDmaSrcAddrOffset:
 +        dma_src_addr_ = val;
 +        break;
 +      case kDmaDstAddrOffset:
 +        dma_dst_addr_ = val;
 +        break;
-+      case kDmaLenFlagsOffset:
-+        dma_len_flags_ = val;
++      case kDmaSrcStrideOffset:
++        dma_src_stride_ = val;
 +        break;
-+      case kDmaXferCfgOffset:
-+        dma_xfer_cfg_ = val;
++      case kDmaDstStrideOffset:
++        dma_dst_stride_ = val;
 +        break;
-+      case kDmaAreaSizeOffset:
-+        dma_area_size_ = val & 0x00FFFFFFu;
++      case kDmaRowBytesOffset:
++        dma_row_bytes_ = val & 0x00FFFFFFu;
          break;
+-      case kDmaStatusOffset:
+-        val = dma_status_;
++      case kDmaRowsOffset:
++        dma_rows_ = val & 0x0000FFFFu;
+         break;
+-      case kDmaDescAddrOffset:
+-        val = dma_desc_addr_;
++      case kDmaPlaneStrideOffset:
++        dma_plane_stride_ = val;
+         break;
+-      case kDmaCurDescOffset:
+-        val = dma_cur_desc_;
++      case kDmaCfgOffset:
++        dma_cfg_ = val & 0x000003FFu;
++        SubmitDma();
+         break;
+-      case kDmaXferRemainOffset:
+-        val = dma_xfer_remain_;
++      default:
++        // Read-only (STATUS, DONE_COUNT, PASS_REM, ROW_REM) and reserved
++        // (0x10, 0x14, 0x1c) registers ignore writes without faulting.
+         break;
+     }
+-    if (db->size<uint8_t>() == 4) {
+-      db->Set<uint32_t>(0, val);
++  }
++
++  // Services a validated word-multiple CSR read from DmaCore.
++  void HandleDmaRead(uint64_t address, ::mpact::sim::generic::DataBuffer* db) {
++    uint32_t base_offset = static_cast<uint32_t>(address - DmaBase());
++    size_t words = db->size<uint32_t>();
++    for (size_t w = 0; w < words; ++w) {
++      db->Set<uint32_t>(w,
++                        ReadReg32(base_offset + static_cast<uint32_t>(w * 4u)));
+     }
+   }
+ 
++  // Services a validated word-multiple CSR write to DmaCore in ascending lane
++  // order so a 128-bit beat hitting 0x30..0x3c stages W4..W6 before W7 submits.
+   void HandleDmaWrite(uint64_t address, ::mpact::sim::generic::DataBuffer* db) {
+-    uint32_t offset = address - kDmaBase;
+-    uint32_t val = 0;
+-    if (db->size<uint8_t>() == 4) {
+-      val = db->Get<uint32_t>(0);
+-    } else {
++    uint32_t base_offset = static_cast<uint32_t>(address - DmaBase());
++    size_t words = db->size<uint32_t>();
++    for (size_t w = 0; w < words; ++w) {
++      WriteReg32(base_offset + static_cast<uint32_t>(w * 4u),
++                 db->Get<uint32_t>(w));
++    }
++  }
++
++  // Evaluates descriptor submit on a CFG write (DmaCsr.scala priority order:
++  // submitDisabled -> sticky error gate -> align/cfg check -> run).
++  void SubmitDma() {
++    if (!dma_enable_) {
++      dma_cfg_err_ = true;
++      return;
++    }
++    if (dma_align_err_ || dma_cfg_err_ || dma_xfer_err_) {
+       return;
+     }
+ 
+-    switch (offset) {
+-      case kDmaCtrlOffset:
+-        dma_ctrl_ = val;
+-        if ((dma_ctrl_ & (kDmaCtrlEnable | kDmaCtrlStart)) ==
+-            (kDmaCtrlEnable | kDmaCtrlStart)) {
+-          RunDma();
+-        }
+-        break;
+-      case kDmaDescAddrOffset:
+-        dma_desc_addr_ = val;
+-        break;
++    dma_done_ = false;
++    uint32_t mode = dma_cfg_ & 0x3u;
++    uint32_t xfer_width = (dma_cfg_ >> 2) & 0x7u;
++    uint32_t n_channels = (dma_cfg_ >> 5) & 0x1Fu;
++    bool deint = (mode == kDmaModeDeinterleave);
++    uint32_t beats_per_row =
++        (dma_row_bytes_ + kDmaBeatBytes - 1u) / kDmaBeatBytes;
++
++    // Row strides are used and checked only when ROWS > 1.
++    bool align_error = (((dma_src_addr_ | dma_dst_addr_) & 0xFu) != 0u) ||
++                       ((dma_rows_ > 1u) &&
++                        (((dma_src_stride_ | dma_dst_stride_) & 0xFu) != 0u)) ||
++                       (deint && ((dma_plane_stride_ & 0xFu) != 0u));
++    bool bad_shape = (dma_rows_ == 0u) || (dma_row_bytes_ == 0u);
++    bool bad_mode = (mode >= kDmaModeTranspose);
++    uint32_t elem_mask = (1u << xfer_width) - 1u;
++    bool bad_deint =
++        deint && ((n_channels < 2u) || (n_channels > kDmaMaxChannels) ||
++                  (xfer_width > 4u) || ((dma_row_bytes_ & elem_mask) != 0u) ||
++                  (dma_plane_stride_ < beats_per_row * kDmaBeatBytes));
++    bool cfg_error = bad_shape || bad_mode || bad_deint;
++
++    if (align_error) dma_align_err_ = true;
++    if (cfg_error) dma_cfg_err_ = true;
++    if (align_error || cfg_error) return;
++
++    if (deint) {
++      RunDeinterleaveDma(xfer_width, n_channels, beats_per_row);
++    } else {
++      RunCopyDma(beats_per_row);
      }
    }
  
 -  void RunDma() {
 -    dma_status_ |= kDmaStatusBusy;
 -    dma_status_ &= ~kDmaStatusDone;
-+  // Validates DmaCore CSRs on CTRL.START (DmaCsr.scala) and runs valid jobs.
-+  void StartDma() {
-+    dma_done_ = false;
-+    bool error_eff = dma_align_err_ || dma_cfg_err_ || dma_xfer_err_;
-+
-+    bool align_error = ((dma_src_addr_ | dma_dst_addr_) & 0xFu) != 0u;
-+    uint32_t len = dma_len_flags_ & 0x00FFFFFFu;
-+    uint32_t xfer_width = (dma_len_flags_ >> 24) & 0x7u;
-+    bool bad_mode = ((dma_len_flags_ >> 27) & 0x7u) != 0u;
-+    bool bad_elem_size = xfer_width > 4u;
-+    uint32_t n_areas = dma_xfer_cfg_ & 0xFFu;
-+    bool strided = n_areas > 1u;
-+    bool bad_length = (len == 0u) || (strided && dma_area_size_ == 0u);
-+    bool bad_areas = (n_areas == 0u) || (n_areas > kDmaBeatBytes);
-+    bool cfg_error = bad_mode || bad_elem_size || bad_length || bad_areas;
-+
-+    if (align_error) dma_align_err_ = true;
-+    if (cfg_error) dma_cfg_err_ = true;
-+    if (align_error || cfg_error || error_eff) return;
-+
-+    RunDma(len, xfer_width, n_areas);
-+  }
- 
--    uint32_t desc_addr = dma_desc_addr_;
-+  // Executes a validated memcopy (n_areas == 1) or strided de-interleave job.
-+  void RunDma(uint32_t len, uint32_t xfer_width, uint32_t n_areas) {
-     ::mpact::sim::generic::DataBufferFactory db_factory;
 -
+-    uint32_t desc_addr = dma_desc_addr_;
++  // Executes a validated 1D or 2D COPY job (MODE == 0) through the bypass
++  // geometry, masking the final beat of every row when ROW_BYTES % 16 != 0.
++  void RunCopyDma(uint32_t beats_per_row) {
+     ::mpact::sim::generic::DataBufferFactory db_factory;
++    auto* beat_db = db_factory.Allocate(kDmaBeatBytes);
++    uint32_t tail_bytes = dma_row_bytes_ & (kDmaBeatBytes - 1u);
++    auto* tail_db =
++        (tail_bytes != 0u) ? db_factory.Allocate(tail_bytes) : nullptr;
++
++    for (uint32_t row = 0; row < dma_rows_; ++row) {
++      uint32_t row_src = dma_src_addr_ + row * dma_src_stride_;
++      uint32_t row_dst = dma_dst_addr_ + row * dma_dst_stride_;
++      for (uint32_t beat = 0; beat < beats_per_row; ++beat) {
++        uint32_t src_beat = row_src + beat * kDmaBeatBytes;
++        if (IsDmaBusErrorBeat(src_beat)) {
++          dma_xfer_err_ = true;
++          if (tail_db != nullptr) tail_db->DecRef();
++          beat_db->DecRef();
++          return;
++        }
++        parent_->Load(src_beat, beat_db, /*inst=*/nullptr, /*context=*/nullptr);
++
++        uint32_t dst_beat = row_dst + beat * kDmaBeatBytes;
++        if (IsDmaBusErrorBeat(dst_beat)) {
++          dma_xfer_err_ = true;
++          if (tail_db != nullptr) tail_db->DecRef();
++          beat_db->DecRef();
++          return;
++        }
+ 
 -    while (desc_addr != 0) {
 -      dma_cur_desc_ = desc_addr;
 -
 -      // Read descriptor (32 bytes)
 -      auto* desc_db = db_factory.Allocate(32);
 -      parent_->Load(desc_addr, desc_db, nullptr, nullptr);
--
++        if (beat + 1u == beats_per_row && tail_db != nullptr) {
++          for (uint32_t b = 0; b < tail_bytes; ++b) {
++            tail_db->Set<uint8_t>(b, beat_db->Get<uint8_t>(b));
++          }
++          parent_->Store(dst_beat, tail_db);
++        } else {
++          parent_->Store(dst_beat, beat_db);
++        }
++      }
++    }
+ 
 -      uint32_t src_addr = desc_db->Get<uint32_t>(0);
 -      uint32_t dst_addr = desc_db->Get<uint32_t>(1);
 -      uint32_t len_flags = desc_db->Get<uint32_t>(2);
 -      uint32_t next_desc = desc_db->Get<uint32_t>(3);
--
++    if (tail_db != nullptr) tail_db->DecRef();
++    beat_db->DecRef();
++    dma_done_ = true;
++    ++dma_done_count_;
++  }
+ 
 -      uint32_t xfer_len = len_flags & 0x00FFFFFFu;
--
++  // Executes a validated 1D or 2D DE-INTERLEAVE job (MODE == 1,
++  // N_CHANNELS == 2..16), stepping rows by SRC_STRIDE / DST_STRIDE, planes by
++  // PLANE_STRIDE, and masking the final pass tail of every row.
++  void RunDeinterleaveDma(uint32_t xfer_width, uint32_t n_channels,
++                          uint32_t passes) {
++    ::mpact::sim::generic::DataBufferFactory db_factory;
++    auto* beat_db = db_factory.Allocate(kDmaBeatBytes);
++
++    uint32_t tail_bytes = dma_row_bytes_ & (kDmaBeatBytes - 1u);
++    auto* tail_db =
++        (tail_bytes != 0u) ? db_factory.Allocate(tail_bytes) : nullptr;
++    uint32_t row_pitch = dma_plane_stride_;
++    uint32_t elem_bytes = 1u << xfer_width;
++    uint32_t elems_per_beat = kDmaBeatBytes >> xfer_width;
++    uint8_t pass_src[kDmaMaxChannels * kDmaBeatBytes];
++
++    for (uint32_t row = 0; row < dma_rows_; ++row) {
++      uint32_t src_row_base = dma_src_addr_ + row * dma_src_stride_;
++      uint32_t dst_row_base = dma_dst_addr_ + row * dma_dst_stride_;
++      for (uint32_t pass = 0; pass < passes; ++pass) {
++        uint32_t src_pass_base =
++            src_row_base + pass * n_channels * kDmaBeatBytes;
++        for (uint32_t r = 0; r < n_channels; ++r) {
++          uint32_t src_addr = src_pass_base + r * kDmaBeatBytes;
++          if (IsDmaBusErrorBeat(src_addr)) {
++            dma_xfer_err_ = true;
++            if (tail_db != nullptr) tail_db->DecRef();
++            beat_db->DecRef();
++            return;
++          }
++          parent_->Load(src_addr, beat_db, /*inst=*/nullptr,
++                        /*context=*/nullptr);
++          for (uint32_t b = 0; b < kDmaBeatBytes; ++b) {
++            pass_src[r * kDmaBeatBytes + b] = beat_db->Get<uint8_t>(b);
++          }
++        }
+ 
 -      if (xfer_len > 0) {
 -        auto* data_db = db_factory.Allocate(xfer_len);
 -        parent_->Load(src_addr, data_db, nullptr, nullptr);
 -        parent_->Store(dst_addr, data_db);
 -        data_db->DecRef();
-+    auto* beat_db = db_factory.Allocate(kDmaBeatBytes);
-+
-+    // DmaCsr.scala: memcopy uses area_size = len and forces logElemSize = 4.
-+    uint32_t area_size = (n_areas == 1u) ? len : dma_area_size_;
-+    uint32_t eff_width = (n_areas == 1u) ? 4u : xfer_width;
-+    uint32_t passes = (area_size + kDmaBeatBytes - 1u) / kDmaBeatBytes;
-+    uint32_t tail_bytes = area_size & (kDmaBeatBytes - 1u);
-+    uint32_t row_pitch = passes * kDmaBeatBytes;
-+    uint32_t elem_bytes = 1u << eff_width;
-+    uint32_t elems_per_beat = kDmaBeatBytes >> eff_width;
-+    uint8_t pass_src[kDmaBeatBytes * kDmaBeatBytes];
-+
-+    for (uint32_t pass = 0; pass < passes; ++pass) {
-+      uint32_t src_pass_base = dma_src_addr_ + pass * n_areas * kDmaBeatBytes;
-+      for (uint32_t r = 0; r < n_areas; ++r) {
-+        uint32_t src_addr = src_pass_base + r * kDmaBeatBytes;
-+        if (IsDmaBusErrorBeat(src_addr)) {
-+          dma_xfer_err_ = true;
-+          beat_db->DecRef();
-+          return;
-+        }
-+        parent_->Load(src_addr, beat_db, /*inst=*/nullptr,
-+                      /*context=*/nullptr);
-+        for (uint32_t b = 0; b < kDmaBeatBytes; ++b) {
-+          pass_src[r * kDmaBeatBytes + b] = beat_db->Get<uint8_t>(b);
++        bool use_tail = (pass + 1u == passes && tail_db != nullptr);
++        uint32_t write_bytes = use_tail ? tail_bytes : kDmaBeatBytes;
++        auto* out_db = use_tail ? tail_db : beat_db;
++        for (uint32_t plane = 0; plane < n_channels; ++plane) {
++          uint32_t dst_addr =
++              dst_row_base + plane * row_pitch + pass * kDmaBeatBytes;
++          if (IsDmaBusErrorBeat(dst_addr)) {
++            dma_xfer_err_ = true;
++            if (tail_db != nullptr) tail_db->DecRef();
++            beat_db->DecRef();
++            return;
++          }
++          uint8_t gathered[kDmaBeatBytes];
++          for (uint32_t k = 0; k < elems_per_beat; ++k) {
++            uint32_t src_off = (k * n_channels + plane) * elem_bytes;
++            for (uint32_t b = 0; b < elem_bytes; ++b) {
++              gathered[k * elem_bytes + b] = pass_src[src_off + b];
++            }
++          }
++          for (uint32_t b = 0; b < write_bytes; ++b) {
++            out_db->Set<uint8_t>(b, gathered[b]);
++          }
++          parent_->Store(dst_addr, out_db);
 +        }
        }
- 
+-
 -      desc_db->DecRef();
 -      desc_addr = next_desc;
-+      uint32_t write_bytes = (pass + 1u == passes && tail_bytes != 0u)
-+                                 ? tail_bytes
-+                                 : kDmaBeatBytes;
-+      auto* out_db = (write_bytes == kDmaBeatBytes)
-+                         ? beat_db
-+                         : db_factory.Allocate(write_bytes);
-+      for (uint32_t plane = 0; plane < n_areas; ++plane) {
-+        uint32_t dst_addr =
-+            dma_dst_addr_ + plane * row_pitch + pass * kDmaBeatBytes;
-+        if (IsDmaBusErrorBeat(dst_addr)) {
-+          dma_xfer_err_ = true;
-+          if (out_db != beat_db) out_db->DecRef();
-+          beat_db->DecRef();
-+          return;
-+        }
-+        uint8_t gathered[kDmaBeatBytes];
-+        for (uint32_t k = 0; k < elems_per_beat; ++k) {
-+          uint32_t src_off = (k * n_areas + plane) * elem_bytes;
-+          for (uint32_t b = 0; b < elem_bytes; ++b) {
-+            gathered[k * elem_bytes + b] = pass_src[src_off + b];
-+          }
-+        }
-+        for (uint32_t b = 0; b < write_bytes; ++b) {
-+          out_db->Set<uint8_t>(b, gathered[b]);
-+        }
-+        parent_->Store(dst_addr, out_db);
-+      }
-+      if (out_db != beat_db) out_db->DecRef();
      }
  
 -    dma_status_ &= ~kDmaStatusBusy;
 -    dma_status_ |= kDmaStatusDone;
++    if (tail_db != nullptr) tail_db->DecRef();
 +    beat_db->DecRef();
 +    dma_done_ = true;
++    ++dma_done_count_;
    }
  
    ::mpact::sim::util::MemoryInterface* parent_;
@@ -413,15 +699,19 @@ index 8954ba5..de2813a 100644
 +  bool dma_align_err_ = false;
 +  bool dma_cfg_err_ = false;
 +  bool dma_xfer_err_ = false;
++  uint8_t dma_done_count_ = 0;
 +  uint32_t dma_src_addr_ = 0;
 +  uint32_t dma_dst_addr_ = 0;
-+  uint32_t dma_len_flags_ = 0;
-+  uint32_t dma_xfer_cfg_ = 1;  // n_areas = 1 out of reset (DmaCsr.scala)
-+  uint32_t dma_area_size_ = 0;
++  uint32_t dma_src_stride_ = 0;
++  uint32_t dma_dst_stride_ = 0;
++  uint32_t dma_row_bytes_ = 0;
++  uint32_t dma_rows_ = 0;
++  uint32_t dma_plane_stride_ = 0;
++  uint32_t dma_cfg_ = 0;
  };
  
  // Wraps a decoded instruction to call the trace callback before executing it.
-@@ -391,6 +561,7 @@ class MpactSimulator final : public CoralNPUSimulator {
+@@ -391,6 +828,7 @@ class MpactSimulator final : public CoralNPUSimulator {
          rv_decoder_(&rv_state_, &dma_memory_),
          observing_decoder_(&rv_decoder_, &memory_, &observer_state_),
          rv_top_("CoralNPUPlaceholder", &rv_state_, &observing_decoder_) {
@@ -429,7 +719,7 @@ index 8954ba5..de2813a 100644
      // Make sure the architectural and abi register aliases are added.
      std::string reg_name;
      for (int i = 0; i < 32; i++) {
-@@ -543,6 +714,10 @@ class MpactSimulator final : public CoralNPUSimulator {
+@@ -543,6 +981,10 @@ class MpactSimulator final : public CoralNPUSimulator {
    bool fault_ = false;
    // Whether the last run failed, so that the state of the core is unknown.
    bool run_failed_ = false;
@@ -440,7 +730,7 @@ index 8954ba5..de2813a 100644
  };
  
  void MpactSimulator::ReadMem(uint32_t addr, size_t size, char* data) {
-@@ -564,6 +739,16 @@ const CoralNPUMailbox& MpactSimulator::ReadMailbox() {
+@@ -564,6 +1006,16 @@ const CoralNPUMailbox& MpactSimulator::ReadMailbox() {
  }
  
  void MpactSimulator::WriteMem(uint32_t addr, size_t size, const char* data) {
@@ -457,7 +747,7 @@ index 8954ba5..de2813a 100644
    auto result = rv_top_.WriteMemory(addr, data, size);
    if (!result.ok()) {
      std::cerr << "Error: " << result.status() << std::endl;
-@@ -581,11 +766,17 @@ void MpactSimulator::WriteMailbox(const CoralNPUMailbox& mailbox) {
+@@ -581,11 +1033,17 @@ void MpactSimulator::WriteMailbox(const CoralNPUMailbox& mailbox) {
  }
  
  void MpactSimulator::Run(uint32_t start_addr) {

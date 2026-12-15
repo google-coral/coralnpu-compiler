@@ -36,6 +36,7 @@ def coralnpu_rv32_elf(
         copts = [],
         ldflags = [],
         dispatch = False,
+        crt_archive = "//crt:libcoralnpu_crt",
         linker_script = "//crt:coralnpu_tcm_ld",
         tags = [],
         **kwargs):
@@ -49,8 +50,9 @@ def coralnpu_rv32_elf(
       copts: Additional C compiler flags for `src`.
       ldflags: Additional linker flags appended to `RV32_LDFLAGS`.
       dispatch: If True, includes IREE's `executable_library.h` and links
-        `libcoralnpu_iree` + `libcoralnpu_crt` like `CoralNPULinkerTool.cpp`;
-        otherwise links `libcoralnpu_crt` alone.
+        `libcoralnpu_iree` + `crt_archive` like `CoralNPULinkerTool.cpp`;
+        otherwise links `crt_archive` alone.
+      crt_archive: CRT archive target to link (defaults to `libcoralnpu_crt`).
       linker_script: Linker script target.
       tags: Bazel tags (`target=coralnpu` is added automatically).
       **kwargs: Forwarded to `native.genrule`.
@@ -60,9 +62,9 @@ def coralnpu_rv32_elf(
 
     archives = [
         "//crt:libcoralnpu_iree",
-        "//crt:libcoralnpu_crt",
+        crt_archive,
     ] if dispatch else [
-        "//crt:libcoralnpu_crt",
+        crt_archive,
     ]
     extra_srcs = [RV32_IREE_EXECUTABLE_LIBRARY_HDR] if dispatch else []
     extra_inc = (" -I" + RV32_IREE_INC) if dispatch else ""

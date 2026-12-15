@@ -12,22 +12,27 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Strided 2D gather and hardware de-interleave DMA test.
+// Strided 2D gather/scatter and hardware de-interleave DMA test.
 //
-// Part 1 gathers ROWS rows (ROW_BYTES each, spaced SRC_PITCH bytes apart in
-// DDR) into a contiguous DTCM buffer using one 1D transfer per row and checks
-// a guard beat past the tile.
+// Part 1 exercises single-kick 2D strided gather and scatter
+// (coralnpu_dma_copy_2d_async) across both full-beat tiles and partial-beat
+// row lengths (45 B) with 16-byte-aligned addresses and strides, verifying
+// per-row gap canaries, ignored strides when ROWS == 1, and ROWS reset back to
+// 1 on subsequent 1D copies.
 //
 // Part 2 exercises DmaCore's hardware strided de-interleave mode
 // (coralnpu_dma_deinterleave_async) across all valid element widths
-// (elem_width_log2 = 0..4, i.e. 1, 2, 4, 8, and 16-byte elements), verifying
-// plane padding gaps, shape validation, memcopy ignoring non-zero xfer_width,
-// and clean reset back to contiguous memcopy mode.
+// (elem_width_log2 = 0..4, i.e. 1, 2, 4, 8, and 16-byte elements), custom
+// PLANE_STRIDE > row_pitch and 2D strided de-interleave (ROWS > 1) via direct
+// MMIO, shape validation, and n_areas == 1 dispatching as COPY mode (ignoring
+// non-zero xfer_width).
 
 #include <stdint.h>
 
 #include "crt/coralnpu_dma.h"
 #include "tests/dma/dma_test_common.h"
+
+#define REG32(addr) (*(volatile uint32_t *)(uintptr_t)(addr))
 
 #define ROWS 8u
 #define ROW_BYTES 64u  // 16 u32 words per row
@@ -37,26 +42,55 @@
 #define GUARD_WORDS (CORALNPU_DMA_BEAT_BYTES / 4u)
 #define GUARD_VALUE 0xDEADBEEFu
 
+#define TAIL_2D_ROWS 7u
+#define TAIL_2D_ROW_BYTES 45u  // 2 full beats + 13-byte masked tail beat
+#define TAIL_2D_SRC_OFF 16u
+#define TAIL_2D_SRC_STRIDE 208u  // 16-byte aligned (13 * 16)
+#define TAIL_2D_DST_OFF 32u
+#define TAIL_2D_DST_STRIDE 64u  // 16-byte aligned (>= 45 B)
+#define TAIL_2D_SCATTER_OFF 48u
+#define TAIL_2D_SCATTER_STRIDE 192u  // 16-byte aligned (12 * 16)
+#define TAIL_2D_DTCM_CAP \
+  (TAIL_2D_DST_OFF + TAIL_2D_ROWS * TAIL_2D_DST_STRIDE + 16u)
+#define TAIL_2D_DDR_DST_CAP \
+  (TAIL_2D_SCATTER_OFF + TAIL_2D_ROWS * TAIL_2D_SCATTER_STRIDE + 16u)
+
 #define DEINT_AREAS 3u
 #define DEINT_MAX_ROW_PITCH 48u
+#define DEINT_CUSTOM_PITCH 64u
 #define DEINT_DST_CAP \
-  (DEINT_AREAS * DEINT_MAX_ROW_PITCH + CORALNPU_DMA_BEAT_BYTES)
+  (DEINT_AREAS * DEINT_CUSTOM_PITCH + CORALNPU_DMA_BEAT_BYTES)
 #define DEINT_SRC_CAP (DEINT_AREAS * DEINT_MAX_ROW_PITCH)
+#define DEINT_2D_ROWS 3u
+#define DEINT_2D_ELEM_LOG2 1u  // 2-byte elements
+#define DEINT_2D_ELEM_BYTES (1u << DEINT_2D_ELEM_LOG2)
+#define DEINT_2D_ELEMS 11u  // 22 B/plane/row (1 full beat + 6 B masked tail)
+#define DEINT_2D_ROW_BYTES (DEINT_2D_ELEMS * DEINT_2D_ELEM_BYTES)
+#define DEINT_2D_DST_STRIDE 32u    // 16B-aligned row pitch (>= 22 B)
+#define DEINT_2D_PLANE_STRIDE 96u  // CHW planar: 3 rows * 32 B/row
+#define DEINT_2D_SRC_STRIDE 112u   // 16B-aligned (> 2 passes * 3 ch * 16 B)
+#define DEINT_2D_DST_CAP \
+  (DEINT_AREAS * DEINT_2D_PLANE_STRIDE + CORALNPU_DMA_BEAT_BYTES)
 #define DEINT_CANARY 0xCCu
 
 static uint32_t dtcm_tile[ROWS * ROW_WORDS + GUARD_WORDS]
     __attribute__((aligned(64)));
+static uint8_t dtcm_tail_2d[TAIL_2D_DTCM_CAP] __attribute__((aligned(64)));
 static uint8_t dtcm_planes[DEINT_DST_CAP] __attribute__((aligned(64)));
 
 _Static_assert(ROW_BYTES % CORALNPU_DMA_BEAT_BYTES == 0u,
                "ROW_BYTES must be 16-byte aligned");
 _Static_assert(SRC_PITCH % CORALNPU_DMA_BEAT_BYTES == 0u,
                "SRC_PITCH must be 16-byte aligned");
+_Static_assert(DEINT_2D_DST_CAP <= sizeof(dtcm_tail_2d),
+               "2D de-interleave output must fit in dtcm_tail_2d");
+
 _Static_assert(DDR_SRC % CORALNPU_DMA_BEAT_BYTES == 0u,
                "DDR_SRC must be 16-byte aligned");
 
 static volatile uint32_t *const ddr_src = (volatile uint32_t *)DDR_SRC;
 static volatile uint8_t *const ddr_src_u8 = (volatile uint8_t *)DDR_SRC;
+static volatile uint8_t *const ddr_dst_u8 = (volatile uint8_t *)DDR_DST;
 
 // Deterministic byte value for (elem_log2, group_idx, plane, byte_in_elem).
 static uint8_t expected_deint_byte(uint32_t elem_log2, uint32_t idx,
@@ -128,17 +162,15 @@ static int run(void) {
     dtcm_tile[i] = GUARD_VALUE;
   }
 
-  // Part 1: per-row 2D strided gather into contiguous DTCM.
-  for (uint32_t r = 0; r < ROWS; ++r) {
-    uint32_t row_dst = (uint32_t)(uintptr_t)&dtcm_tile[r * ROW_WORDS];
-    if (coralnpu_dma_copy_async(row_dst, DDR_SRC + r * SRC_PITCH, ROW_BYTES) !=
-        CORALNPU_DMA_OK) {
-      return 2;
-    }
-    if (coralnpu_dma_wait_done() != CORALNPU_DMA_OK) {
-      dma_test_result[1] = coralnpu_dma_error_flags();
-      return 3;
-    }
+  // Part 1a: single-kick 2D strided gather into contiguous DTCM.
+  if (coralnpu_dma_copy_2d_async((uint32_t)(uintptr_t)dtcm_tile, ROW_BYTES,
+                                 DDR_SRC, SRC_PITCH, ROW_BYTES,
+                                 ROWS) != CORALNPU_DMA_OK) {
+    return 2;
+  }
+  if (coralnpu_dma_wait_done() != CORALNPU_DMA_OK) {
+    dma_test_result[1] = coralnpu_dma_error_flags();
+    return 3;
   }
 
   for (uint32_t r = 0; r < ROWS; ++r) {
@@ -148,6 +180,89 @@ static int run(void) {
   }
   for (uint32_t i = 0; i < GUARD_WORDS; ++i) {
     if (dtcm_tile[ROWS * ROW_WORDS + i] != GUARD_VALUE) return 5;
+  }
+
+  // Part 1b: 2D strided gather (DDR -> DTCM) and scatter (DTCM -> DDR) with
+  // non-16B row_bytes (45 B) and 16B-aligned offsets/strides, followed by a
+  // single-row copy with unaligned strides verifying ROWS resets back to 1 and
+  // ROWS == 1 ignores strides (dma.md §3 rule 1).
+  uint32_t tail_2d_src_cap =
+      TAIL_2D_SRC_OFF + TAIL_2D_ROWS * TAIL_2D_SRC_STRIDE;
+  for (uint32_t b = 0; b < tail_2d_src_cap; ++b) {
+    ddr_src_u8[b] = (uint8_t)((b * 31u + 19u) ^ 0x5Cu);
+  }
+  for (uint32_t b = 0; b < TAIL_2D_DTCM_CAP; ++b) {
+    dtcm_tail_2d[b] = DEINT_CANARY;
+  }
+  if (coralnpu_dma_copy_2d_async(
+          (uint32_t)(uintptr_t)(dtcm_tail_2d + TAIL_2D_DST_OFF),
+          TAIL_2D_DST_STRIDE, DDR_SRC + TAIL_2D_SRC_OFF, TAIL_2D_SRC_STRIDE,
+          TAIL_2D_ROW_BYTES, TAIL_2D_ROWS) != CORALNPU_DMA_OK ||
+      coralnpu_dma_wait_done() != CORALNPU_DMA_OK) {
+    return 20;
+  }
+  for (uint32_t b = 0; b < TAIL_2D_DST_OFF; ++b) {
+    if (dtcm_tail_2d[b] != DEINT_CANARY) return 21;
+  }
+  for (uint32_t r = 0; r < TAIL_2D_ROWS; ++r) {
+    uint32_t dst_row = TAIL_2D_DST_OFF + r * TAIL_2D_DST_STRIDE;
+    uint32_t src_row = TAIL_2D_SRC_OFF + r * TAIL_2D_SRC_STRIDE;
+    for (uint32_t c = 0; c < TAIL_2D_ROW_BYTES; ++c) {
+      if (dtcm_tail_2d[dst_row + c] != ddr_src_u8[src_row + c]) return 22;
+    }
+    for (uint32_t c = TAIL_2D_ROW_BYTES; c < TAIL_2D_DST_STRIDE; ++c) {
+      if (dtcm_tail_2d[dst_row + c] != DEINT_CANARY) return 23;
+    }
+  }
+  for (uint32_t b = TAIL_2D_DST_OFF + TAIL_2D_ROWS * TAIL_2D_DST_STRIDE;
+       b < TAIL_2D_DTCM_CAP; ++b) {
+    if (dtcm_tail_2d[b] != DEINT_CANARY) return 24;
+  }
+
+  for (uint32_t b = 0; b < TAIL_2D_DDR_DST_CAP; ++b) {
+    ddr_dst_u8[b] = DEINT_CANARY;
+  }
+  if (coralnpu_dma_copy_2d_async(
+          DDR_DST + TAIL_2D_SCATTER_OFF, TAIL_2D_SCATTER_STRIDE,
+          (uint32_t)(uintptr_t)(dtcm_tail_2d + TAIL_2D_DST_OFF),
+          TAIL_2D_DST_STRIDE, TAIL_2D_ROW_BYTES,
+          TAIL_2D_ROWS) != CORALNPU_DMA_OK ||
+      coralnpu_dma_wait_done() != CORALNPU_DMA_OK) {
+    return 25;
+  }
+  for (uint32_t b = 0; b < TAIL_2D_SCATTER_OFF; ++b) {
+    if (ddr_dst_u8[b] != DEINT_CANARY) return 26;
+  }
+  for (uint32_t r = 0; r < TAIL_2D_ROWS; ++r) {
+    uint32_t dst_row = TAIL_2D_SCATTER_OFF + r * TAIL_2D_SCATTER_STRIDE;
+    uint32_t src_row = TAIL_2D_SRC_OFF + r * TAIL_2D_SRC_STRIDE;
+    for (uint32_t c = 0; c < TAIL_2D_ROW_BYTES; ++c) {
+      if (ddr_dst_u8[dst_row + c] != ddr_src_u8[src_row + c]) return 27;
+    }
+    for (uint32_t c = TAIL_2D_ROW_BYTES; c < TAIL_2D_SCATTER_STRIDE; ++c) {
+      if (ddr_dst_u8[dst_row + c] != DEINT_CANARY) return 28;
+    }
+  }
+  for (uint32_t b = TAIL_2D_SCATTER_OFF + TAIL_2D_ROWS * TAIL_2D_SCATTER_STRIDE;
+       b < TAIL_2D_DDR_DST_CAP; ++b) {
+    if (ddr_dst_u8[b] != DEINT_CANARY) return 34;
+  }
+
+  // Subsequent 1-row copy with unaligned strides (7, 9) must succeed without
+  // align_error and reset ROWS from 7 back to 1.
+  for (uint32_t b = 0; b < 64u; ++b) ddr_dst_u8[b] = DEINT_CANARY;
+  if (coralnpu_dma_copy_2d_async(DDR_DST + 16u, /*dst_stride=*/7u,
+                                 DDR_SRC + 32u, /*src_stride=*/9u,
+                                 /*row_bytes=*/19u,
+                                 /*num_rows=*/1u) != CORALNPU_DMA_OK ||
+      coralnpu_dma_wait_done() != CORALNPU_DMA_OK ||
+      REG32(CORALNPU_DMA_ROWS) != 1u) {
+    return 29;
+  }
+  for (uint32_t b = 0; b < 64u; ++b) {
+    uint8_t expected =
+        (b >= 16u && b < 35u) ? ddr_src_u8[b - 16u + 32u] : DEINT_CANARY;
+    if (ddr_dst_u8[b] != expected) return 30;
   }
 
   // Part 2: strided de-interleave validation checks.
@@ -185,9 +300,114 @@ static int run(void) {
     if (rc != 0) return rc;
   }
 
-  // Memcopy (n_areas == 1) must ignore non-zero valid xfer_width (1..4) and
-  // reset XFER_CFG.n_areas back to 1 (DmaCsr.scala fillMc.logElemSize := gMax),
-  // including lengths not divisible by (1 << xfer_width).
+  // Verify custom PLANE_STRIDE (64 B > ceil(40 / 16) * 16 = 48 B) spaces
+  // output planes at 64-byte intervals without touching gap bytes 40..63.
+  for (uint32_t b = 0; b < DEINT_SRC_CAP; ++b) ddr_src_u8[b] = 0xFFu;
+  for (uint32_t idx = 0; idx < 40u; ++idx) {
+    for (uint32_t plane = 0; plane < DEINT_AREAS; ++plane) {
+      ddr_src_u8[idx * DEINT_AREAS + plane] =
+          expected_deint_byte(/*elem_log2=*/0u, idx, plane, /*byte_off=*/0u);
+    }
+  }
+  for (uint32_t b = 0; b < DEINT_DST_CAP; ++b) dtcm_planes[b] = DEINT_CANARY;
+  coralnpu_dma_fence();
+  REG32(CORALNPU_DMA_CTRL) = CORALNPU_DMA_CTRL_ENABLE;
+  REG32(CORALNPU_DMA_SRC_ADDR) = DDR_SRC;
+  REG32(CORALNPU_DMA_DST_ADDR) = planes_addr;
+  REG32(CORALNPU_DMA_ROW_BYTES) = 40u;
+  REG32(CORALNPU_DMA_ROWS) = 1u;
+  REG32(CORALNPU_DMA_PLANE_STRIDE) = DEINT_CUSTOM_PITCH;
+  REG32(CORALNPU_DMA_CFG) =
+      coralnpu_dma_make_cfg(CORALNPU_DMA_MODE_DEINTERLEAVE,
+                            /*elem_width_log2=*/0u, DEINT_AREAS);
+  coralnpu_dma_fence();
+  while ((REG32(CORALNPU_DMA_STATUS) & CORALNPU_DMA_STATUS_BUSY) != 0u ||
+         (REG32(CORALNPU_DMA_STATUS) &
+          (CORALNPU_DMA_STATUS_DONE | CORALNPU_DMA_STATUS_ERROR)) == 0u) {
+  }
+  coralnpu_dma_fence();
+  if ((REG32(CORALNPU_DMA_STATUS) & CORALNPU_DMA_STATUS_ERROR) != 0u) return 31;
+  for (uint32_t plane = 0; plane < DEINT_AREAS; ++plane) {
+    const uint8_t *row = dtcm_planes + plane * DEINT_CUSTOM_PITCH;
+    for (uint32_t idx = 0; idx < 40u; ++idx) {
+      if (row[idx] !=
+          expected_deint_byte(/*elem_log2=*/0u, idx, plane, /*byte_off=*/0u)) {
+        return 32;
+      }
+    }
+    for (uint32_t b = 40u; b < DEINT_CUSTOM_PITCH; ++b) {
+      if (row[b] != DEINT_CANARY) return 33;
+    }
+  }
+  for (uint32_t b = DEINT_AREAS * DEINT_CUSTOM_PITCH; b < DEINT_DST_CAP; ++b) {
+    if (dtcm_planes[b] != DEINT_CANARY) return 35;
+  }
+
+  // Verify 2D strided DE-INTERLEAVE (ROWS = 3, 2 B elements, 22 B/plane/row
+  // with 6 B masked tail on every row, CHW planar layout with SRC_STRIDE /
+  // DST_STRIDE / PLANE_STRIDE).
+  for (uint32_t b = 0; b < DEINT_2D_ROWS * DEINT_2D_SRC_STRIDE; ++b) {
+    ddr_src_u8[b] = 0xFFu;
+  }
+  for (uint32_t r = 0; r < DEINT_2D_ROWS; ++r) {
+    uint32_t row_off = r * DEINT_2D_SRC_STRIDE;
+    for (uint32_t idx = 0; idx < DEINT_2D_ELEMS; ++idx) {
+      for (uint32_t plane = 0; plane < DEINT_AREAS; ++plane) {
+        uint32_t base =
+            row_off + (idx * DEINT_AREAS + plane) * DEINT_2D_ELEM_BYTES;
+        for (uint32_t b = 0; b < DEINT_2D_ELEM_BYTES; ++b) {
+          ddr_src_u8[base + b] = expected_deint_byte(
+              DEINT_2D_ELEM_LOG2, r * DEINT_2D_ELEMS + idx, plane, b);
+        }
+      }
+    }
+  }
+  for (uint32_t b = 0; b < DEINT_2D_DST_CAP; ++b)
+    dtcm_tail_2d[b] = DEINT_CANARY;
+  coralnpu_dma_fence();
+  REG32(CORALNPU_DMA_CTRL) = CORALNPU_DMA_CTRL_ENABLE;
+  REG32(CORALNPU_DMA_SRC_ADDR) = DDR_SRC;
+  REG32(CORALNPU_DMA_DST_ADDR) = (uint32_t)(uintptr_t)dtcm_tail_2d;
+  REG32(CORALNPU_DMA_SRC_STRIDE) = DEINT_2D_SRC_STRIDE;
+  REG32(CORALNPU_DMA_DST_STRIDE) = DEINT_2D_DST_STRIDE;
+  REG32(CORALNPU_DMA_ROW_BYTES) = DEINT_2D_ROW_BYTES;
+  REG32(CORALNPU_DMA_ROWS) = DEINT_2D_ROWS;
+  REG32(CORALNPU_DMA_PLANE_STRIDE) = DEINT_2D_PLANE_STRIDE;
+  REG32(CORALNPU_DMA_CFG) = coralnpu_dma_make_cfg(
+      CORALNPU_DMA_MODE_DEINTERLEAVE, DEINT_2D_ELEM_LOG2, DEINT_AREAS);
+  coralnpu_dma_fence();
+  while ((REG32(CORALNPU_DMA_STATUS) & CORALNPU_DMA_STATUS_BUSY) != 0u ||
+         (REG32(CORALNPU_DMA_STATUS) &
+          (CORALNPU_DMA_STATUS_DONE | CORALNPU_DMA_STATUS_ERROR)) == 0u) {
+  }
+  coralnpu_dma_fence();
+  if ((REG32(CORALNPU_DMA_STATUS) & CORALNPU_DMA_STATUS_ERROR) != 0u) return 36;
+  for (uint32_t plane = 0; plane < DEINT_AREAS; ++plane) {
+    for (uint32_t r = 0; r < DEINT_2D_ROWS; ++r) {
+      const uint8_t *dst_row = dtcm_tail_2d + plane * DEINT_2D_PLANE_STRIDE +
+                               r * DEINT_2D_DST_STRIDE;
+      for (uint32_t idx = 0; idx < DEINT_2D_ELEMS; ++idx) {
+        for (uint32_t b = 0; b < DEINT_2D_ELEM_BYTES; ++b) {
+          if (dst_row[idx * DEINT_2D_ELEM_BYTES + b] !=
+              expected_deint_byte(DEINT_2D_ELEM_LOG2, r * DEINT_2D_ELEMS + idx,
+                                  plane, b)) {
+            return 37;
+          }
+        }
+      }
+      for (uint32_t b = DEINT_2D_ROW_BYTES; b < DEINT_2D_DST_STRIDE; ++b) {
+        if (dst_row[b] != DEINT_CANARY) return 38;
+      }
+    }
+  }
+  for (uint32_t b = DEINT_AREAS * DEINT_2D_PLANE_STRIDE; b < DEINT_2D_DST_CAP;
+       ++b) {
+    if (dtcm_tail_2d[b] != DEINT_CANARY) return 39;
+  }
+
+  // Single-channel deinterleave_async (n_areas == 1) must emit MODE_COPY,
+  // ignoring non-zero valid xfer_width (1..4) even on lengths not divisible by
+  // (1 << xfer_width).
   for (uint32_t w = 1u; w <= CORALNPU_DMA_MAX_WIDTH_LOG2; ++w) {
     const uint32_t copy_len = 37u;
     for (uint32_t b = 0; b < 48u; ++b) {

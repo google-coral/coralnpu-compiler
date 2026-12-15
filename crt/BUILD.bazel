@@ -75,37 +75,44 @@ expand_template(
     template = ":coralnpu_tcm_ld_tpl",
 )
 
-# Compile and archive coralnpu_crt using the local RV32 toolchain
-genrule(
-    name = "libcoralnpu_crt",
-    srcs = [
-        "@coralnpu_hw//toolchain/crt:crt.S",
-        "@coralnpu_hw//toolchain/crt:coralnpu_start.S",
-        "@coralnpu_hw//toolchain/crt:coralnpu_exceptions.cc",
-        "@coralnpu_hw//toolchain/crt:cxx_guards.cc",
-        "coralnpu_dma.h",
-        "coralnpu_dma.c",
-        "@rv32_toolchain//:all_files",
-        "@rv32_toolchain//:bin/riscv32-unknown-elf-clang",
-        "@rv32_toolchain//:bin/riscv32-unknown-elf-clang++",
-        "@rv32_toolchain//:bin/riscv32-unknown-elf-ar",
-    ],
-    outs = ["libcoralnpu_crt.a"],
-    cmd = """
-        {clang} {clang_flags} {copts} -c $(execpath @coralnpu_hw//toolchain/crt:crt.S) -o crt.o
-        {clang} {clang_flags} {copts} -c $(execpath @coralnpu_hw//toolchain/crt:coralnpu_start.S) -o coralnpu_start.o
-        {clangxx} {clang_flags} {copts} -c $(execpath @coralnpu_hw//toolchain/crt:coralnpu_exceptions.cc) -o coralnpu_exceptions.o
-        {clangxx} {clang_flags} {copts} -c $(execpath @coralnpu_hw//toolchain/crt:cxx_guards.cc) -o cxx_guards.o
-        {clang} {clang_flags} {copts} -c $(execpath coralnpu_dma.c) -o coralnpu_dma.o
-        {ar} rcs $@ crt.o coralnpu_start.o coralnpu_exceptions.o cxx_guards.o coralnpu_dma.o
-    """.format(
-        ar = "$(execpath @rv32_toolchain//:bin/riscv32-unknown-elf-ar)",
-        clang = "$(execpath @rv32_toolchain//:bin/riscv32-unknown-elf-clang)",
-        clang_flags = RV32_CLANG_FLAGS,
-        clangxx = "$(execpath @rv32_toolchain//:bin/riscv32-unknown-elf-clang++)",
-        copts = RV32_COPTS,
-    ),
-)
+# Compile and archive coralnpu_crt variants using the local RV32 toolchain.
+[
+    genrule(
+        name = name,
+        srcs = [
+            "@coralnpu_hw//toolchain/crt:crt.S",
+            "@coralnpu_hw//toolchain/crt:coralnpu_start.S",
+            "@coralnpu_hw//toolchain/crt:coralnpu_exceptions.cc",
+            "@coralnpu_hw//toolchain/crt:cxx_guards.cc",
+            "coralnpu_dma.h",
+            "coralnpu_dma.c",
+            "@rv32_toolchain//:all_files",
+            "@rv32_toolchain//:bin/riscv32-unknown-elf-clang",
+            "@rv32_toolchain//:bin/riscv32-unknown-elf-clang++",
+            "@rv32_toolchain//:bin/riscv32-unknown-elf-ar",
+        ],
+        outs = [name + ".a"],
+        cmd = """
+            {clang} {clang_flags} {copts} -c $(execpath @coralnpu_hw//toolchain/crt:crt.S) -o crt.o
+            {clang} {clang_flags} {copts} -c $(execpath @coralnpu_hw//toolchain/crt:coralnpu_start.S) -o coralnpu_start.o
+            {clangxx} {clang_flags} {copts} -c $(execpath @coralnpu_hw//toolchain/crt:coralnpu_exceptions.cc) -o coralnpu_exceptions.o
+            {clangxx} {clang_flags} {copts} -c $(execpath @coralnpu_hw//toolchain/crt:cxx_guards.cc) -o cxx_guards.o
+            {clang} {clang_flags} {copts}{dma_copts} -c $(execpath coralnpu_dma.c) -o coralnpu_dma.o
+            {ar} rcs $@ crt.o coralnpu_start.o coralnpu_exceptions.o cxx_guards.o coralnpu_dma.o
+        """.format(
+            ar = "$(execpath @rv32_toolchain//:bin/riscv32-unknown-elf-ar)",
+            clang = "$(execpath @rv32_toolchain//:bin/riscv32-unknown-elf-clang)",
+            clang_flags = RV32_CLANG_FLAGS,
+            clangxx = "$(execpath @rv32_toolchain//:bin/riscv32-unknown-elf-clang++)",
+            copts = RV32_COPTS,
+            dma_copts = dma_copts,
+        ),
+    )
+    for name, dma_copts in [
+        ("libcoralnpu_crt", ""),
+        ("libcoralnpu_crt_immediate", " -DCORALNPU_DMA_ISSUE_MODE=0"),
+    ]
+]
 
 # Compile and archive coralnpu_iree using the local RV32 toolchain
 genrule(

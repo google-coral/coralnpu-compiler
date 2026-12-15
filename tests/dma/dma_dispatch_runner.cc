@@ -15,7 +15,7 @@
 // Runs dma_dispatch_test through iree_hal_simulator_issue_dispatch_inline with
 // a 16 KB writeable binding (more than the 12 KB below the DMA trace) across
 // four dispatches on one reused MPACT simulator:
-//   0: default layout (leaves sticky ALIGN_ERROR + XFER_CFG=3 at exit)
+//   0: default layout (leaves sticky XFER_ERROR + CFG_ERROR and W0..W7 at exit)
 //   1: default layout (verifies per-dispatch DmaCore CSR reset and trace reset)
 //   2: highmem layout with an extra host write in [0x10000, 0x18000) and a
 //      sentinel in highmem ITCM at 0x00032000 (verifies highmem detection is

@@ -28,17 +28,24 @@
 // TODO(DMA): this pass is the place where the copies between memory and DTCM
 // must become DMA transfers. Each copy here moves one tile (the rows of a slice
 // of a binding) between memory and DTCM. With DMA:
-// - Issue one 1D DMA transfer per row (or one transfer when contiguous). Both
-//   addresses must be 16-byte aligned (DmaCore masks partial final beats).
-// - Start the transfer of an input tile before the computation, and wait for
-//   it (coralnpu_dma_wait_done) before the first read of the DTCM buffer. With
-//   double buffering, start the transfer of the next tile (e.g. the next K
-//   chunk) while the current tile computes.
+// - Issue one 2D or contiguous 1D DMA transfer (coralnpu_dma_copy_2d_async /
+//   coralnpu_dma_copy_async; DmaCore requires 16-byte-aligned base addresses
+//   and multi-row strides, and masks partial tail beats for arbitrary
+//   ROW_BYTES) when the slice has at most one non-collapsible outer dimension.
+//   Rank-3+ tiles need one 2D command per outer index (each consuming one slot
+//   of the 8-entry queue), and transfers with ROW_BYTES > 24 bits or
+//   ROWS > 16 bits can be chunked across multiple DMA commands.
+// - Start the transfer of input tiles before the computation (up to
+//   CORALNPU_DMA_QUEUE_DEPTH = 8 commands, e.g. both LHS and RHS, may be queued
+//   back-to-back), and wait for the batch (coralnpu_dma_wait_done) before the
+//   first read of the DTCM buffers. With double buffering, queue the transfers
+//   of the next K chunk's tiles while the current tile computes.
 // - Start the transfer of a staged result after its last write, and wait for
 //   it before the next write to the DTCM buffer (or at the end of the
 //   dispatch).
 // - Keep the vector loops of this pass as the fallback for the copies that the
-//   DMA cannot do (e.g. bad alignment or length).
+//   DMA cannot do (e.g. non-16-byte-aligned addresses/strides or ITCM .rodata
+//   sources).
 //===----------------------------------------------------------------------===//
 
 #include "compiler/Transforms/CoralNPUTileSizeSelectionUtils.h"
