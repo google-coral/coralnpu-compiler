@@ -1,0 +1,79 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+load("@rules_python//python:defs.bzl", "py_binary", "py_library")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "clean.sh",
+    "test_chat.sh",
+])
+
+py_library(
+    name = "qwen_util",
+    srcs = ["qwen_util.py"],
+    imports = ["."],
+    deps = [
+        "//examples:torch_utils",
+        "@pip_deps//jax",
+        "@pip_deps//ml_dtypes",
+        "@pip_deps//numpy",
+        "@pip_deps_torch//safetensors",
+        "@pip_deps_torch//tokenizers",
+        "@pip_deps_torch//torch",
+    ],
+)
+
+py_library(
+    name = "qwen_export",
+    srcs = ["qwen_export.py"],
+    imports = ["."],
+    deps = [
+        ":qwen_util",
+        "@pip_deps//jax",
+    ],
+)
+
+py_library(
+    name = "qwen_runtime",
+    srcs = ["qwen_runtime.py"],
+    imports = ["."],
+    deps = [
+        ":qwen_util",
+        "@iree_core//runtime/bindings/python:runtime",
+        "@pip_deps//numpy",
+    ],
+)
+
+py_binary(
+    name = "export_qwen",
+    srcs = ["export_qwen.py"],
+    deps = [
+        ":qwen_export",
+        ":qwen_util",
+        "//examples:torch_utils",
+    ],
+)
+
+py_binary(
+    name = "chat",
+    srcs = ["chat.py"],
+    deps = [
+        ":qwen_runtime",
+        ":qwen_util",
+        "//examples:torch_utils",
+        "@iree_core//runtime/bindings/python:runtime",
+    ],
+)
